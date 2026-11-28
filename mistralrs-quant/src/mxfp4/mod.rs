@@ -1,8 +1,9 @@
 use std::sync::{atomic::AtomicUsize, Arc};
 
-use candle_core::{DType, Device, Result, Tensor};
+use candle_core::{CpuStorage, DType, Device, Result, Storage, Tensor};
 use safetensors::tensor::Dtype;
 
+use crate::moe_cpu::{self, ExpertWeights, GroupedGather};
 use crate::uqff::{UqffHeaderMatch, UqffLayerHeaderView};
 use crate::{
     IsqType, QuantMethod, QuantMethodConfig, QuantizeOntoGuard, QuantizedConfig, QuantizedSerde,
@@ -36,6 +37,8 @@ pub struct MXFP4Layer {
     /// Optional bias: [N] or [num_experts, N]
     #[allow(dead_code)]
     bias: Option<Tensor>,
+    /// Stable identity for the expert cache; see [`moe_cpu::next_layer_id`].
+    cache_id: u64,
 }
 
 impl MXFP4Layer {
@@ -83,6 +86,7 @@ impl QuantMethod for MXFP4Layer {
                 blocks,
                 scales,
                 bias,
+                cache_id: moe_cpu::next_layer_id(),
             }),
         }
     }
@@ -306,6 +310,7 @@ impl MXFP4Layer {
             blocks,
             scales,
             bias,
+            cache_id: moe_cpu::next_layer_id(),
         }
     }
 
@@ -436,6 +441,7 @@ impl MXFP4Layer {
             blocks,
             scales,
             bias,
+            cache_id: moe_cpu::next_layer_id(),
         }))
     }
 
@@ -510,6 +516,7 @@ impl MXFP4Layer {
             blocks,
             scales,
             bias,
+            cache_id: moe_cpu::next_layer_id(),
         }))
     }
 
@@ -552,6 +559,7 @@ impl MXFP4Layer {
             blocks,
             scales,
             bias,
+            cache_id: moe_cpu::next_layer_id(),
         }))
     }
 
@@ -599,6 +607,7 @@ impl MXFP4Layer {
             blocks,
             scales,
             bias,
+            cache_id: moe_cpu::next_layer_id(),
         }))
     }
 
@@ -761,85 +770,180 @@ impl MXFP4Layer {
         Ok(result)
     }
 
-    /// CPU MoE forward: blocked dequant per (token, expert) pair.
-    /// Avoids dequantizing all experts, only touches the needed weight blocks.
+    /// CPU MoE forward: routed gather over only the experts selected by this step.
+    ///
+    /// Contiguous CPU storage is borrowed with zero copies (`borrow_expert_slices`);
+    /// anything else is materialized once through the bounded expert cache
+    /// (`lease_routed_experts`). Decode-sized calls run the fused per-element
+    /// kernel (SIMD-dispatched), while prefill-sized calls group routed rows
+    /// per expert so the packed weights stream once ([`GroupedGather`]).
     fn gather_forward_dequantize(&self, x: &Tensor, indices: &Tensor) -> Result<Tensor> {
         use rayon::prelude::*;
 
         let x_dims = x.dims();
         let indices_dims = indices.dims();
 
+        // Routing must be shaped [tokens, topk]; a rank-mismatched indices
+        // tensor would otherwise panic on the topk read below (or mis-index
+        // the gather rows).
+        if x_dims.len() != 2 && x_dims.len() != 3 {
+            candle_core::bail!(
+                "MXFP4 routed gather requires x shaped [tokens, K] or [tokens, topk, K], got {x_dims:?}"
+            );
+        }
+        if indices_dims.len() != 2 {
+            candle_core::bail!(
+                "MXFP4 routed gather requires indices shaped [tokens, topk], got {indices_dims:?}"
+            );
+        }
+
         let (num_tokens, topk, k, x_has_topk) = if x_dims.len() == 2 {
             (x_dims[0], indices_dims[1], x_dims[1], false)
         } else {
             (x_dims[0], x_dims[1], x_dims[2], true)
         };
+        if indices_dims[0] != num_tokens || indices_dims[1] != topk {
+            candle_core::bail!(
+                "MXFP4 routed gather requires indices shaped [tokens, topk] matching x, got {indices_dims:?} for x {x_dims:?}"
+            );
+        }
 
         let blocks_dims = self.blocks.dims();
+        if blocks_dims.len() != 3 {
+            candle_core::bail!(
+                "MXFP4 routed gather requires stacked expert weights [experts, N, K/2], got {blocks_dims:?}"
+            );
+        }
         let num_experts = blocks_dims[0];
         let n = blocks_dims[1];
+        if k % MXFP4_BLOCK_SIZE != 0 || blocks_dims[2] * 2 != k {
+            candle_core::bail!(
+                "MXFP4 routed gather requires K ({k}) divisible by {MXFP4_BLOCK_SIZE} and matching packed expert dims"
+            );
+        }
+        // A scales stack with matching total length but wrong shape would
+        // silently mis-index expert data, so validate it explicitly.
+        if self.scales.dims() != [num_experts, n, k / MXFP4_BLOCK_SIZE] {
+            candle_core::bail!(
+                "MXFP4 routed gather requires scales stacked as [experts, N, K/{}], got {:?}",
+                MXFP4_BLOCK_SIZE,
+                self.scales.dims()
+            );
+        }
         let k_half = k / 2;
         let num_blocks_per_row = k / MXFP4_BLOCK_SIZE;
-        let half_block = MXFP4_BLOCK_SIZE / 2;
 
         let x_f32 = x.to_dtype(DType::F32)?.to_device(&Device::Cpu)?;
         let x_data: Vec<f32> = x_f32.flatten_all()?.to_vec1()?;
 
         let indices_cpu = indices.to_device(&Device::Cpu)?.to_dtype(DType::U32)?;
         let indices_data: Vec<u32> = indices_cpu.flatten_all()?.to_vec1()?;
+        let rows = num_tokens * topk;
+        debug_assert_eq!(indices_data.len(), rows);
 
-        // Materialize only experts selected by this routing step. The previous path copied
-        // every expert's packed weights and scales into temporary Vecs on every decode token.
-        // Narrow before moving to CPU so even a device fallback transfers only routed slices.
-        let mut loaded = vec![false; num_experts];
-        let mut expert_data: Vec<Option<(Vec<u8>, Vec<u8>)>> =
-            std::iter::repeat_with(|| None).take(num_experts).collect();
-        for &expert_id in &indices_data {
-            let expert_idx = expert_id as usize;
-            if expert_idx >= num_experts {
-                candle_core::bail!(
-                    "MXFP4 routed expert index {expert_idx} is out of range for {num_experts} experts"
+        let (unique, slot_of_expert) = Self::unique_expert_slots(&indices_data, num_experts)?;
+        let per_expert_blocks = n * k_half;
+        let per_expert_scales = n * (k_half / (MXFP4_BLOCK_SIZE / 2));
+        let stats = moe_cpu::global_moe_cpu_stats();
+
+        // Zero-copy borrows when both stacks are contiguous CPU storage; the
+        // read guards stay alive until the end of this function, keeping the
+        // borrowed slices valid while the gather runs. Anything else falls
+        // back to the bounded expert cache.
+        let (blocks_guard, blocks_layout) = self.blocks.storage_and_layout();
+        let (scales_guard, scales_layout) = self.scales.storage_and_layout();
+        let weights = match Self::borrow_expert_slices(
+            &blocks_guard,
+            blocks_layout,
+            &scales_guard,
+            scales_layout,
+            &unique,
+            per_expert_blocks,
+            per_expert_scales,
+        ) {
+            Some(weights) => {
+                stats.record_borrowed_bytes(
+                    (unique.len() as u64) * (per_expert_blocks + per_expert_scales) as u64,
                 );
+                weights
             }
-            if !loaded[expert_idx] {
-                let expert_blocks = self
-                    .blocks
-                    .narrow(0, expert_idx, 1)?
-                    .to_device(&Device::Cpu)?;
-                let expert_scales = self
-                    .scales
-                    .narrow(0, expert_idx, 1)?
-                    .to_device(&Device::Cpu)?;
-                expert_data[expert_idx] = Some((
-                    expert_blocks.flatten_all()?.to_vec1()?,
-                    expert_scales.flatten_all()?.to_vec1()?,
-                ));
-                loaded[expert_idx] = true;
-            }
-        }
+            None => self.lease_routed_experts(&unique)?,
+        };
 
-        let bias_data: Option<Vec<f32>> = self
+        let bias_f32 = self
             .bias
             .as_ref()
             .map(|bias| {
                 bias.to_dtype(DType::F32)?
                     .to_device(&Device::Cpu)?
-                    .flatten_all()?
-                    .to_vec1()
+                    .contiguous()
             })
             .transpose()?;
         let bias_is_per_expert = self.bias.as_ref().is_some_and(|bias| bias.rank() == 2);
+        // Borrow the bias when it is already contiguous CPU f32; the fallback
+        // copy is tiny relative to the weights.
+        let bias_storage = bias_f32.as_ref().map(|bias| bias.storage_and_layout());
+        let bias_borrowed: Option<&[f32]> = match &bias_storage {
+            Some((storage, layout)) => match (&**storage, layout.contiguous_offsets()) {
+                (Storage::Cpu(CpuStorage::F32(data)), Some((start, end))) => {
+                    Some(&data[start..end])
+                }
+                _ => None,
+            },
+            None => None,
+        };
+        // Materialize the bias copy once, up front, instead of assigning it
+        // inside only one match arm (the historical `let bias_owned;` pattern
+        // silently relied on evaluation order).
+        let bias_owned: Option<Vec<f32>> = match &bias_borrowed {
+            Some(_) => None,
+            None => bias_f32
+                .as_ref()
+                .map(|bias| bias.flatten_all()?.to_vec1())
+                .transpose()?,
+        };
+        let bias_slice = bias_borrowed.or(bias_owned.as_deref());
+
+        let avg_rows_per_expert = rows.div_ceil(weights.len().max(1));
+
+        if avg_rows_per_expert >= moe_cpu::GROUPED_MIN_ROWS_PER_EXPERT {
+            // Prefill: each expert's packed weights stream once while its routed
+            // rows run as dense f32 dots. Output is built n-major and transposed
+            // through the dtype conversion on the way out.
+            let gather = GroupedGather {
+                x: &x_data,
+                indices: &indices_data,
+                weights: &weights,
+                slot_of_expert: &slot_of_expert,
+                bias: bias_slice,
+                bias_is_per_expert,
+                topk,
+                x_has_topk,
+                n,
+                k,
+                num_experts,
+            };
+            let mut out_n_major = vec![0f32; n * rows];
+            gather.run(&mut out_n_major);
+            return Tensor::from_vec(out_n_major, (n, rows), &Device::Cpu)?
+                .t()?
+                .to_dtype(x.dtype())?
+                .contiguous()?
+                .to_device(x.device())?
+                .reshape((num_tokens, topk, n));
+        }
+
+        let simd = moe_cpu::mxfp4_kernel_is_simd();
+        stats.record_gather(rows, simd);
 
         // Output is [num_tokens * topk, n]. Each element is independent, so decode
         // can use all available CPU workers even when there is only one input token.
-        let mut output = vec![0f32; num_tokens * topk * n];
+        let mut output = vec![0f32; rows * n];
         let compute_output = |output_idx: usize, output_value: &mut f32| {
             let out_row = output_idx / n;
             let row = output_idx % n;
             let expert_idx = indices_data[out_row] as usize;
-            let (blocks_data, scales_data) = expert_data[expert_idx]
-                .as_ref()
-                .expect("routed expert slices were loaded before compute");
+            let (blocks_data, scales_data) = weights[slot_of_expert[expert_idx] as usize].parts();
 
             let x_offset = if x_has_topk {
                 out_row * k
@@ -847,29 +951,18 @@ impl MXFP4Layer {
                 (out_row / topk) * k
             };
 
-            let mut dot = 0f32;
-            for blk in 0..num_blocks_per_row {
-                let col_start = blk * MXFP4_BLOCK_SIZE;
-                let x_blk =
-                    &x_data[x_offset + col_start..x_offset + col_start + MXFP4_BLOCK_SIZE];
-                let scale = scales_data[row * num_blocks_per_row + blk] as usize;
-                let dequant = &Self::DEQUANT_LUT[scale];
-                let block_start = row * k_half + blk * half_block;
-                let blk_bytes = &blocks_data[block_start..block_start + half_block];
+            let mut dot = moe_cpu::mxfp4_row_dot(
+                &x_data[x_offset..x_offset + k],
+                &blocks_data[row * k_half..(row + 1) * k_half],
+                &scales_data[row * num_blocks_per_row..(row + 1) * num_blocks_per_row],
+            );
 
-                let mut block_dot = 0f32;
-                for byte_i in 0..half_block {
-                    let packed = blk_bytes[byte_i];
-                    let w0 = dequant[(packed & 0x0F) as usize];
-                    let w1 = dequant[((packed >> 4) & 0x0F) as usize];
-                    block_dot += x_blk[byte_i * 2] * w0 + x_blk[byte_i * 2 + 1] * w1;
-                }
-                // Preserve the reference path's per-block accumulation order.
-                dot += block_dot;
-            }
-
-            if let Some(bias) = &bias_data {
-                let bias_offset = if bias_is_per_expert { expert_idx * n } else { 0 };
+            if let Some(bias) = bias_slice {
+                let bias_offset = if bias_is_per_expert {
+                    expert_idx * n
+                } else {
+                    0
+                };
                 dot += bias[bias_offset + row];
             }
             *output_value = dot;
@@ -887,10 +980,101 @@ impl MXFP4Layer {
                 .for_each(|(idx, value)| compute_output(idx, value));
         }
 
-        Tensor::from_vec(output, (num_tokens * topk, n), &Device::Cpu)?
+        Tensor::from_vec(output, (rows, n), &Device::Cpu)?
             .to_device(x.device())?
             .to_dtype(x.dtype())?
             .reshape((num_tokens, topk, n))
+    }
+
+    /// Deduplicate routed expert ids into `(unique ids, expert -> slot)` maps.
+    fn unique_expert_slots(indices: &[u32], num_experts: usize) -> Result<(Vec<usize>, Vec<u32>)> {
+        let mut slot_of_expert = vec![u32::MAX; num_experts];
+        let mut unique: Vec<usize> = Vec::new();
+        for &expert_id in indices {
+            let expert_idx = expert_id as usize;
+            if expert_idx >= num_experts {
+                candle_core::bail!(
+                    "MXFP4 routed expert index {expert_idx} is out of range for {num_experts} experts"
+                );
+            }
+            if slot_of_expert[expert_idx] == u32::MAX {
+                slot_of_expert[expert_idx] = unique.len() as u32;
+                unique.push(expert_idx);
+            }
+        }
+        Ok((unique, slot_of_expert))
+    }
+
+    /// Borrow each routed expert as a zero-copy slice when both stacks are
+    /// contiguous CPU storage covering full experts.
+    fn borrow_expert_slices<'a>(
+        blocks_storage: &'a Storage,
+        blocks_layout: &candle_core::Layout,
+        scales_storage: &'a Storage,
+        scales_layout: &candle_core::Layout,
+        unique: &[usize],
+        per_expert_blocks: usize,
+        per_expert_scales: usize,
+    ) -> Option<Vec<ExpertWeights<'a>>> {
+        let (Storage::Cpu(CpuStorage::U8(blocks)), Some((blocks_start, blocks_end))) =
+            (blocks_storage, blocks_layout.contiguous_offsets())
+        else {
+            return None;
+        };
+        let (Storage::Cpu(CpuStorage::U8(scales)), Some((scales_start, scales_end))) =
+            (scales_storage, scales_layout.contiguous_offsets())
+        else {
+            return None;
+        };
+        let blocks = &blocks[blocks_start..blocks_end];
+        let scales = &scales[scales_start..scales_end];
+        if unique.len() * per_expert_blocks > blocks.len()
+            || unique.len() * per_expert_scales > scales.len()
+        {
+            return None;
+        }
+        Some(
+            unique
+                .iter()
+                .map(|&expert| ExpertWeights::Borrowed {
+                    blocks: &blocks[expert * per_expert_blocks..(expert + 1) * per_expert_blocks],
+                    scales: &scales[expert * per_expert_scales..(expert + 1) * per_expert_scales],
+                })
+                .collect(),
+        )
+    }
+
+    /// Materialize the routed experts through the bounded global expert cache.
+    ///
+    /// Misses of different experts overlap on Rayon workers, and each expert is
+    /// copied at most once: later calls are served from RAM. Narrow before the
+    /// transfer so even a device fallback moves only the routed slices.
+    fn lease_routed_experts(&self, unique: &[usize]) -> Result<Vec<ExpertWeights<'_>>> {
+        use rayon::prelude::*;
+
+        let cache = moe_cpu::global_expert_cache();
+        let layer = self.cache_id;
+        let stats = moe_cpu::global_moe_cpu_stats();
+        unique
+            .par_iter()
+            .map(|&expert| {
+                let key = moe_cpu::ExpertKey {
+                    layer,
+                    expert: expert as u32,
+                };
+                let (blocks, scales) = cache.lease(key, || {
+                    let expert_blocks =
+                        self.blocks.narrow(0, expert, 1)?.to_device(&Device::Cpu)?;
+                    let expert_scales =
+                        self.scales.narrow(0, expert, 1)?.to_device(&Device::Cpu)?;
+                    let blocks: Vec<u8> = expert_blocks.flatten_all()?.to_vec1()?;
+                    let scales: Vec<u8> = expert_scales.flatten_all()?.to_vec1()?;
+                    stats.record_copied_bytes((blocks.len() + scales.len()) as u64);
+                    Ok((Arc::from(blocks), Arc::from(scales)))
+                })?;
+                Ok(ExpertWeights::Owned { blocks, scales })
+            })
+            .collect()
     }
 }
 
@@ -993,6 +1177,25 @@ mod tests {
         let expected = expected.flatten_all()?.to_vec1::<f32>()?;
         assert_eq!(actual.len(), expected.len());
         for (actual, expected) in actual.into_iter().zip(expected) {
+            assert!(
+                (actual - expected).abs() <= tolerance,
+                "expected {expected}, got {actual}"
+            );
+        }
+        Ok(())
+    }
+
+    /// Relative closeness for SIMD and grouped kernels, whose accumulation
+    /// order differs from the scalar reference but not their accuracy. The
+    /// bound scales with `k` because reordered f32 sums drift proportionally
+    /// to the number of accumulated terms.
+    fn assert_close_relative(actual: &Tensor, expected: &Tensor, k: usize) -> Result<()> {
+        let actual = actual.flatten_all()?.to_vec1::<f32>()?;
+        let expected = expected.flatten_all()?.to_vec1::<f32>()?;
+        assert_eq!(actual.len(), expected.len());
+        let drift = 1e-6 * k as f32 + 1e-4;
+        for (actual, expected) in actual.into_iter().zip(expected) {
+            let tolerance = drift * (1.0 + expected.abs());
             assert!(
                 (actual - expected).abs() <= tolerance,
                 "expected {expected}, got {actual}"
@@ -1262,26 +1465,27 @@ mod tests {
                         &x_data[x_offset + col_start..x_offset + col_start + MXFP4_BLOCK_SIZE];
 
                     for row in 0..n {
-                        let scale =
-                            scales_data[expert_scales_base + row * num_blocks_per_row + blk]
-                                as usize;
+                        let scale = scales_data[expert_scales_base + row * num_blocks_per_row + blk]
+                            as usize;
                         let dequant = &MXFP4Layer::DEQUANT_LUT[scale];
-                        let block_start =
-                            expert_blocks_base + row * k_half + blk * half_block;
+                        let block_start = expert_blocks_base + row * k_half + blk * half_block;
                         let blk_bytes = &blocks_data[block_start..block_start + half_block];
                         let mut dot = 0f32;
                         for byte_i in 0..half_block {
                             let packed = blk_bytes[byte_i];
                             dot += x_blk[byte_i * 2] * dequant[(packed & 0x0F) as usize]
-                                + x_blk[byte_i * 2 + 1]
-                                    * dequant[((packed >> 4) & 0x0F) as usize];
+                                + x_blk[byte_i * 2 + 1] * dequant[((packed >> 4) & 0x0F) as usize];
                         }
                         output[out_row * n + row] += dot;
                     }
                 }
 
                 if let Some(bias) = &bias_data {
-                    let bias_offset = if bias_is_per_expert { expert_idx * n } else { 0 };
+                    let bias_offset = if bias_is_per_expert {
+                        expert_idx * n
+                    } else {
+                        0
+                    };
                     for row in 0..n {
                         output[out_row * n + row] += bias[bias_offset + row];
                     }
@@ -1339,7 +1543,9 @@ mod tests {
         const N: usize = 2048;
         let indices = Tensor::new(&[[1u32, 3u32]], &Device::Cpu)?;
         let input = Tensor::from_vec(
-            (0..K).map(|index| (index as f32 % 13.0) / 7.0).collect::<Vec<_>>(),
+            (0..K)
+                .map(|index| (index as f32 % 13.0) / 7.0)
+                .collect::<Vec<_>>(),
             (1, K),
             &Device::Cpu,
         )?;
@@ -1367,57 +1573,285 @@ mod tests {
     }
 
     #[test]
+    fn cpu_mxfp4_grouped_gather_matches_serial_reference() -> Result<()> {
+        const K: usize = 128;
+        const N: usize = 256;
+        const EXPERTS: usize = 8;
+        const TOKENS: usize = 37;
+        const TOPK: usize = 3;
+        // 111 routed rows over 8 experts averages well above the grouped
+        // threshold, so this exercises the grouped prefill path end to end.
+        let layer = gather_test_layer(EXPERTS, N, K, true)?;
+        let indices = Tensor::from_vec(
+            (0..TOKENS * TOPK)
+                .map(|slot| ((slot * 5 + slot / TOPK) % EXPERTS) as u32)
+                .collect::<Vec<_>>(),
+            (TOKENS, TOPK),
+            &Device::Cpu,
+        )?;
+        let input = Tensor::from_vec(
+            (0..TOKENS * K)
+                .map(|index| ((index as f32 % 23.0) - 11.0) / 7.0)
+                .collect::<Vec<_>>(),
+            (TOKENS, K),
+            &Device::Cpu,
+        )?;
+        let input_with_topk = input
+            .reshape((TOKENS, 1, K))?
+            .broadcast_as((TOKENS, TOPK, K))?
+            .contiguous()?;
+
+        let actual = layer.gather_forward(&input, &indices)?;
+        let expected = serial_gather_forward_reference(&layer, &input, &indices)?;
+        assert_close_relative(&actual, &expected, K)?;
+
+        let actual_topk = layer.gather_forward(&input_with_topk, &indices)?;
+        let expected_topk = serial_gather_forward_reference(&layer, &input_with_topk, &indices)?;
+        assert_close_relative(&actual_topk, &expected_topk, K)?;
+        Ok(())
+    }
+
+    #[test]
+    fn cpu_mxfp4_gather_leases_strided_stacks_through_the_expert_cache() -> Result<()> {
+        const K: usize = 64;
+        const N: usize = 128;
+        const EXPERTS: usize = 4;
+
+        let pattern = |index: usize| ((index * 37 + 11) % 256) as u8;
+        // Same logical weights, once contiguous and once a strided layout; the
+        // strided stack cannot be borrowed and must go through the expert cache.
+        let contiguous = Tensor::from_vec(
+            (0..EXPERTS * N * K / 2).map(pattern).collect::<Vec<_>>(),
+            (EXPERTS, N, K / 2),
+            &Device::Cpu,
+        )?;
+        let strided = contiguous.transpose(0, 2)?.contiguous()?.transpose(0, 2)?;
+        assert_eq!(strided.dims(), contiguous.dims());
+        assert!(strided.is_contiguous() != contiguous.is_contiguous());
+        assert!(contiguous.is_contiguous());
+
+        let scales = Tensor::from_vec(
+            vec![127u8; EXPERTS * N * K / MXFP4_BLOCK_SIZE],
+            (EXPERTS, N, K / MXFP4_BLOCK_SIZE),
+            &Device::Cpu,
+        )?;
+        let bias = Tensor::from_vec(
+            (0..EXPERTS * N)
+                .map(|index| (index % 13) as f32 * 0.01)
+                .collect::<Vec<_>>(),
+            (EXPERTS, N),
+            &Device::Cpu,
+        )?;
+        let contiguous_layer =
+            MXFP4Layer::from_parts(contiguous, scales.clone(), Some(bias.clone()));
+        let strided_layer = MXFP4Layer::from_parts(strided, scales, Some(bias));
+
+        let indices = Tensor::new(&[[0u32, 2u32, 1u32, 3u32]], &Device::Cpu)?;
+        let input = Tensor::from_vec(
+            (0..K)
+                .map(|index| (index as f32 % 13.0) / 7.0)
+                .collect::<Vec<_>>(),
+            (1, K),
+            &Device::Cpu,
+        )?;
+
+        let expected = contiguous_layer.gather_forward(&input, &indices)?;
+        let leased = strided_layer.gather_forward(&input, &indices)?;
+        assert_close(&leased, &expected, 1e-5)?;
+
+        // The leased stack retains its experts in the bounded cache and a
+        // second call must reproduce the first bit for bit.
+        assert!(!crate::global_expert_cache().is_empty());
+        let leased_again = strided_layer.gather_forward(&input, &indices)?;
+        assert_eq!(
+            leased_again.flatten_all()?.to_vec1::<f32>()?,
+            leased.flatten_all()?.to_vec1::<f32>()?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cpu_mxfp4_gather_records_transfer_stats() -> Result<()> {
+        const K: usize = 64;
+        const N: usize = 128;
+        const EXPERTS: usize = 4;
+
+        let layer = gather_test_layer(EXPERTS, N, K, false)?;
+        let indices = Tensor::new(&[[1u32, 3u32]], &Device::Cpu)?;
+        let input = Tensor::from_vec(
+            (0..K)
+                .map(|index| (index as f32 % 13.0) / 7.0)
+                .collect::<Vec<_>>(),
+            (1, K),
+            &Device::Cpu,
+        )?;
+
+        let stats = crate::global_moe_cpu_stats();
+        let before = stats.snapshot();
+        layer.gather_forward(&input, &indices)?;
+        let after = stats.snapshot();
+        // Contiguous CPU stacks are borrowed with zero copied bytes.
+        assert!(after.bytes_borrowed_mib > before.bytes_borrowed_mib);
+        assert!(
+            after.gather_calls + after.grouped_calls > before.gather_calls + before.grouped_calls
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cpu_mxfp4_gather_rejects_mismatched_scales_and_routing() -> Result<()> {
+        const K: usize = 64;
+        const N: usize = 128;
+        const EXPERTS: usize = 4;
+
+        let layer = gather_test_layer(EXPERTS, N, K, false)?;
+        let input = Tensor::from_vec(
+            (0..K)
+                .map(|index| (index as f32 % 13.0) / 7.0)
+                .collect::<Vec<_>>(),
+            (1, K),
+            &Device::Cpu,
+        )?;
+        let indices = Tensor::new(&[[1u32, 3u32]], &Device::Cpu)?;
+
+        // Wrong scales shape: same element count flattened, but [E, N, K/32]
+        // is required, so a [E, K/32, N] stack must bail instead of silently
+        // mis-indexing expert data.
+        let bad_scales = MXFP4Layer::from_parts(
+            layer.blocks.clone(),
+            layer.scales.transpose(1, 2)?.contiguous()?,
+            None,
+        );
+        assert!(bad_scales.gather_forward(&input, &indices).is_err());
+
+        // Routing shaped [tokens, topk] must match x; a rank-mismatched
+        // indices tensor must bail rather than panic mid-gather.
+        let flat_indices = Tensor::from_vec(vec![1u32, 3], (2,), &Device::Cpu)?;
+        assert!(layer.gather_forward(&input, &flat_indices).is_err());
+
+        // A [2, 2] routing for a one-token x mismatches on the token count.
+        let wide_indices = Tensor::new(&[[1u32, 3u32], [0u32, 2u32]], &Device::Cpu)?;
+        assert!(layer.gather_forward(&input, &wide_indices).is_err());
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "manual CPU microbenchmark; run with --ignored --nocapture"]
     fn cpu_mxfp4_gather_benchmark() -> Result<()> {
         const EXPERTS: usize = 32;
         const N: usize = 2048;
         const K: usize = 2048;
         const TOPK: usize = 4;
-        const ITERATIONS: usize = 3;
+        const TOKENS: usize = 128;
+        const ITERATIONS: usize = 5;
 
+        let pattern = |index: usize| ((index * 37 + 11) % 256) as u8;
         let layer = MXFP4Layer::from_parts(
             Tensor::from_vec(
-                vec![0x22u8; EXPERTS * N * (K / 2)],
+                (0..EXPERTS * N * K / 2).map(pattern).collect::<Vec<_>>(),
                 (EXPERTS, N, K / 2),
                 &Device::Cpu,
             )?,
             Tensor::from_vec(
-                vec![127u8; EXPERTS * N * (K / MXFP4_BLOCK_SIZE)],
+                (0..EXPERTS * N * K / MXFP4_BLOCK_SIZE)
+                    .map(|index| (120 + index % 16) as u8)
+                    .collect::<Vec<_>>(),
                 (EXPERTS, N, K / MXFP4_BLOCK_SIZE),
                 &Device::Cpu,
             )?,
             None,
         );
-        let input = Tensor::ones((1, K), DType::F32, &Device::Cpu)?;
-        let indices = Tensor::new(&[[0u32, 7u32, 15u32, 31u32]], &Device::Cpu)?;
+        let decode_input = Tensor::from_vec(
+            (0..K)
+                .map(|index| ((index as f32 % 17.0) - 8.0) / 5.0)
+                .collect::<Vec<_>>(),
+            (1, K),
+            &Device::Cpu,
+        )?;
+        let decode_indices = Tensor::new(&[[0u32, 7u32, 15u32, 31u32]], &Device::Cpu)?;
+        let prefill_input = Tensor::from_vec(
+            (0..TOKENS * K)
+                .map(|index| ((index as f32 % 23.0) - 11.0) / 7.0)
+                .collect::<Vec<_>>(),
+            (TOKENS, K),
+            &Device::Cpu,
+        )?;
+        let prefill_indices = Tensor::from_vec(
+            (0..TOKENS * TOPK)
+                .map(|slot| ((slot * 7) % EXPERTS) as u32)
+                .collect::<Vec<_>>(),
+            (TOKENS, TOPK),
+            &Device::Cpu,
+        )?;
 
-        let reference = serial_gather_forward_reference(&layer, &input, &indices)?;
-        let optimized = layer.gather_forward(&input, &indices)?;
-        assert_close(&optimized, &reference, 1e-5)?;
+        // Correctness gates before any timing.
+        let decode_reference =
+            serial_gather_forward_reference(&layer, &decode_input, &decode_indices)?;
+        assert_close_relative(
+            &layer.gather_forward(&decode_input, &decode_indices)?,
+            &decode_reference,
+            K,
+        )?;
+        let prefill_reference =
+            serial_gather_forward_reference(&layer, &prefill_input, &prefill_indices)?;
+        assert_close_relative(
+            &layer.gather_forward(&prefill_input, &prefill_indices)?,
+            &prefill_reference,
+            K,
+        )?;
+
+        let stats = crate::global_moe_cpu_stats();
+        stats.reset();
 
         let mut serial_times = Vec::with_capacity(ITERATIONS);
-        let mut optimized_times = Vec::with_capacity(ITERATIONS);
+        let mut decode_times = Vec::with_capacity(ITERATIONS);
+        let mut prefill_times = Vec::with_capacity(ITERATIONS);
         for _ in 0..ITERATIONS {
             let start = std::time::Instant::now();
-            let _ = serial_gather_forward_reference(&layer, &input, &indices)?;
+            let _ = serial_gather_forward_reference(&layer, &decode_input, &decode_indices)?;
             serial_times.push(start.elapsed().as_secs_f64() * 1000.0);
 
             let start = std::time::Instant::now();
-            let _ = layer.gather_forward(&input, &indices)?;
-            optimized_times.push(start.elapsed().as_secs_f64() * 1000.0);
+            let _ = layer.gather_forward(&decode_input, &decode_indices)?;
+            decode_times.push(start.elapsed().as_secs_f64() * 1000.0);
+
+            let start = std::time::Instant::now();
+            let _ = layer.gather_forward(&prefill_input, &prefill_indices)?;
+            prefill_times.push(start.elapsed().as_secs_f64() * 1000.0);
         }
         serial_times.sort_by(f64::total_cmp);
-        optimized_times.sort_by(f64::total_cmp);
+        decode_times.sort_by(f64::total_cmp);
+        prefill_times.sort_by(f64::total_cmp);
 
         let serial_ms = serial_times[ITERATIONS / 2];
-        let optimized_ms = optimized_times[ITERATIONS / 2];
+        let decode_ms = decode_times[ITERATIONS / 2];
+        let prefill_ms = prefill_times[ITERATIONS / 2];
         let bytes_per_expert = N * (K / 2 + K / MXFP4_BLOCK_SIZE);
-        let full_copy_mib = (EXPERTS * bytes_per_expert) as f64 / (1024.0 * 1024.0);
         let routed_copy_mib = (TOPK * bytes_per_expert) as f64 / (1024.0 * 1024.0);
         eprintln!(
-            "MXFP4 CPU gather: serial_median_ms={serial_ms:.2}, optimized_median_ms={optimized_ms:.2}, speedup={:.2}x, copied_per_call={full_copy_mib:.1}MiB->{routed_copy_mib:.1}MiB",
-            serial_ms / optimized_ms,
+            "MXFP4 CPU gather (kernel={}): serial_decode_ms={serial_ms:.2}, decode_ms={decode_ms:.2}, decode_speedup={:.2}x, prefill_ms={prefill_ms:.2}, prefill_tok_s={:.1}, borrowed_per_decode_call={routed_copy_mib:.1}MiB (0 copied)",
+            crate::mxfp4_kernel().name(),
+            serial_ms / decode_ms,
+            TOKENS as f64 / (prefill_ms / 1000.0),
         );
+
+        // Kernel A/B: force the scalar kernel for one decode measurement.
+        crate::set_mxfp4_kernel(Some(crate::Mxfp4Kernel::Scalar));
+        let mut scalar_times = Vec::with_capacity(ITERATIONS);
+        for _ in 0..ITERATIONS {
+            let start = std::time::Instant::now();
+            let _ = layer.gather_forward(&decode_input, &decode_indices)?;
+            scalar_times.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+        crate::set_mxfp4_kernel(None);
+        scalar_times.sort_by(f64::total_cmp);
+        let scalar_ms = scalar_times[ITERATIONS / 2];
+        eprintln!(
+            "MXFP4 CPU gather kernel A/B: scalar_decode_ms={scalar_ms:.2}, dispatched_decode_ms={decode_ms:.2}, simd_speedup={:.2}x",
+            scalar_ms / decode_ms,
+        );
+
+        eprint!("{}", stats.snapshot());
         Ok(())
     }
 }

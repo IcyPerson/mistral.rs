@@ -51,6 +51,7 @@ pub mod lfm3_spatial_conv;
 mod lora;
 #[cfg(feature = "cuda")]
 pub mod moe;
+mod moe_cpu;
 mod mxfp4;
 mod mxfp8;
 pub mod nvfp4;
@@ -281,7 +282,14 @@ pub use lora::{
     launch_routed_lora_direct, launch_routed_lora_grouped, RoutedLoraCudaMetadata,
     RoutedLoraCudaWeightTable, RoutedLoraDirectLaunch, RoutedLoraGroupedLaunch,
 };
-pub use mxfp4::MXFP4Layer;
+pub use moe_cpu::{
+    available_ram_bytes, clamp_expert_cache_budget, configure_global_expert_cache,
+    default_expert_cache_budget_bytes, dot_f32, global_expert_cache, global_moe_cpu_stats,
+    mxfp4_dequant_row, mxfp4_kernel, mxfp4_row_dot, next_layer_id, set_mxfp4_kernel, ExpertKey,
+    ExpertRamCache, ExpertWeights, GroupedGather, MoeCpuStats, MoeCpuStatsSnapshot, Mxfp4Kernel,
+    DEFAULT_CACHE_CEIL_MIB, DEFAULT_CACHE_FLOOR_MIB, GROUPED_MIN_ROWS_PER_EXPERT,
+};
+pub use mxfp4::{MXFP4Layer, MXFP4_BLOCK_SIZE};
 pub use nvfp4::{Nvfp4Layer, Nvfp4LayerParts};
 pub use pending_layer::{pending_isq_channel, PendingIsqLayer};
 pub use pertensor_fp8::{fp8_w8a16_linear, fp8_w8a8_linear, Fp8W8A8LinearArgs, PerTensorFP8Linear};

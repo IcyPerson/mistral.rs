@@ -1,0 +1,432 @@
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+
+use super::{
+    clamp_expert_cache_budget, dot_f32, global_moe_cpu_stats, mxfp4_dequant_row, mxfp4_kernel,
+    mxfp4_row_dot, set_mxfp4_kernel, ExpertKey, ExpertRamCache, ExpertWeights, GroupedGather,
+    Mxfp4Kernel,
+};
+
+/// Tests that read or write the global kernel override run under this lock so
+/// the parallel test runner cannot interleave an override with tests that
+/// exercise dispatched kernels (`KERNEL_OVERRIDE` is process-global).
+fn kernel_override_lock() -> MutexGuard<'static, ()> {
+    lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// The shared test mutex behind [`kernel_override_lock`].
+fn lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn pseudo_random_bytes(len: usize, seed: u64) -> Vec<u8> {
+    let mut state = seed;
+    (0..len)
+        .map(|index| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407)
+                .wrapping_add(index as u64);
+            (state >> 56) as u8
+        })
+        .collect()
+}
+
+#[test]
+fn scalar_row_dot_is_bit_identical_to_the_reference_loop() {
+    const K: usize = 256;
+    let x: Vec<f32> = (0..K)
+        .map(|index| ((index % 17) as f32 - 8.0) / 5.0)
+        .collect();
+    let packed = pseudo_random_bytes(K / 2, 0x5eed);
+    let scales: Vec<u8> = (0..K / 32).map(|index| 120 + (index % 16) as u8).collect();
+
+    let fp4: [f32; 16] = [
+        0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+    ];
+    let mut reference = 0f32;
+    for (blk, &scale) in scales.iter().enumerate() {
+        let scale_factor = f32::from_bits((scale as u32) << 23);
+        let mut block_dot = 0f32;
+        for byte_i in 0..16 {
+            let raw = packed[blk * 16 + byte_i];
+            block_dot += x[blk * 32 + byte_i * 2] * (fp4[(raw & 0x0F) as usize] * scale_factor)
+                + x[blk * 32 + byte_i * 2 + 1] * (fp4[((raw >> 4) & 0x0F) as usize] * scale_factor);
+        }
+        reference += block_dot;
+    }
+
+    assert_eq!(
+        super::simd::mxfp4_row_dot_scalar(&x, &packed, &scales),
+        reference
+    );
+}
+
+#[test]
+fn every_kernel_matches_the_scalar_reference() {
+    let _guard = kernel_override_lock();
+    const K: usize = 512;
+    let x: Vec<f32> = (0..K)
+        .map(|index| ((index * 31 % 29) as f32 - 14.0) / 7.0)
+        .collect();
+    let packed = pseudo_random_bytes(K / 2, 0xa11ce);
+    let scales: Vec<u8> = (0..K / 32)
+        .map(|index| 110 + (index * 7 % 36) as u8)
+        .collect();
+
+    let scalar_dot = super::simd::mxfp4_row_dot_scalar(&x, &packed, &scales);
+    let mut scalar_out = vec![0f32; K];
+    super::simd::mxfp4_dequant_row_scalar(&mut scalar_out, &packed, &scales);
+
+    let check = |name: &str, dot: f32, out: &[f32]| {
+        let tolerance = 1e-4 * (1.0 + scalar_dot.abs());
+        assert!(
+            (dot - scalar_dot).abs() <= tolerance,
+            "{name} dot {dot} vs scalar {scalar_dot}"
+        );
+        for (actual, expected) in out.iter().zip(scalar_out.iter()) {
+            let tolerance = 1e-6 * (1.0 + expected.abs());
+            assert!(
+                (actual - expected).abs() <= tolerance,
+                "{name} dequant {actual} vs {expected}"
+            );
+        }
+    };
+
+    // Dispatched entry point with the runtime-selected kernel.
+    let mut out = vec![-1f32; K];
+    mxfp4_dequant_row(&mut out, &packed, &scales);
+    check(
+        mxfp4_kernel().name(),
+        mxfp4_row_dot(&x, &packed, &scales),
+        &out,
+    );
+    let dense = dot_f32(&x, &scalar_out);
+    let tolerance = 1e-4 * (1.0 + dense.abs());
+    assert!((dense - scalar_dot).abs() <= tolerance);
+
+    // Direct AVX2 kernels, when the host can run them.
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+        let mut out = vec![-1f32; K];
+        let (dot, dequant) = unsafe {
+            (
+                super::simd::x86::mxfp4_row_dot_avx2(&x, &packed, &scales),
+                {
+                    super::simd::x86::mxfp4_dequant_row_avx2(&mut out, &packed, &scales);
+                    out
+                },
+            )
+        };
+        check("avx2", dot, &dequant);
+    }
+}
+
+#[test]
+fn kernel_override_round_trips() {
+    let _guard = kernel_override_lock();
+    set_mxfp4_kernel(Some(Mxfp4Kernel::Scalar));
+    assert_eq!(mxfp4_kernel(), Mxfp4Kernel::Scalar);
+    set_mxfp4_kernel(None);
+}
+
+#[test]
+fn kernel_override_locks_against_concurrent_dispatch() {
+    // The override is process-global; the parallel test runner must not be
+    // able to interleave an override with dispatched-kernel checks. Hold the
+    // lock in one thread and verify a second thread cannot take it until the
+    // override is restored.
+    let guard = kernel_override_lock();
+    set_mxfp4_kernel(Some(Mxfp4Kernel::Scalar));
+    let tried = std::thread::spawn(|| {
+        // Must block until the holder releases; try_lock proves contention.
+        lock().try_lock().is_err()
+    })
+    .join()
+    .unwrap();
+    assert!(tried, "override lock did not serialize the tests");
+    set_mxfp4_kernel(None);
+    drop(guard);
+}
+
+#[test]
+fn expert_cache_serves_hits_and_evicts_lru_within_budget() {
+    let cache = ExpertRamCache::new(40);
+    let load =
+        |expert: u32| move || Ok((Arc::from(vec![expert as u8; 12]), Arc::from(vec![0u8; 8])));
+
+    let first = cache
+        .lease(
+            ExpertKey {
+                layer: 1,
+                expert: 0,
+            },
+            load(0),
+        )
+        .unwrap();
+    let second = cache
+        .lease(
+            ExpertKey {
+                layer: 1,
+                expert: 1,
+            },
+            load(1),
+        )
+        .unwrap();
+    assert_eq!(cache.len(), 2);
+    assert_eq!(cache.used_bytes(), 40);
+
+    // Leased entries cannot be evicted, so the third expert is served but not
+    // retained.
+    let third = cache
+        .lease(
+            ExpertKey {
+                layer: 1,
+                expert: 2,
+            },
+            load(2),
+        )
+        .unwrap();
+    assert_eq!(cache.len(), 2);
+    assert_eq!(third.0.as_ref(), [2u8; 12].as_slice());
+
+    // Drop the lease of the oldest entry; the retry may then reclaim it.
+    drop(first);
+    let _ = cache
+        .lease(
+            ExpertKey {
+                layer: 1,
+                expert: 2,
+            },
+            load(2),
+        )
+        .unwrap();
+    assert_eq!(cache.len(), 2);
+    let stats = global_moe_cpu_stats().snapshot();
+    assert!(
+        stats.cache_evictions >= 1,
+        "expected an eviction, got {stats}"
+    );
+
+    // Hits serve the retained bytes without a load.
+    let hit = cache
+        .lease(
+            ExpertKey {
+                layer: 1,
+                expert: 1,
+            },
+            load(1),
+        )
+        .unwrap();
+    assert_eq!(hit.0.as_ref(), [1u8; 12].as_slice());
+    drop(second);
+    drop(third);
+    drop(hit);
+}
+
+#[test]
+fn expert_cache_prefers_the_retained_copy_after_a_racing_insert() {
+    let cache = ExpertRamCache::new(1024);
+    let first = cache
+        .lease(
+            ExpertKey {
+                layer: 7,
+                expert: 3,
+            },
+            || Ok((Arc::from(vec![3u8; 4]), Arc::from(vec![0u8; 4]))),
+        )
+        .unwrap();
+    let second = cache
+        .lease(
+            ExpertKey {
+                layer: 7,
+                expert: 3,
+            },
+            || Ok((Arc::from(vec![9u8; 4]), Arc::from(vec![0u8; 4]))),
+        )
+        .unwrap();
+    assert_eq!(cache.len(), 1);
+    assert_eq!(first.0.as_ref(), second.0.as_ref());
+    drop(first);
+    drop(second);
+}
+
+#[test]
+fn cache_budget_clamps_between_floor_and_ceiling() {
+    const MIB: u64 = 1024 * 1024;
+    // The floor yields to scarce memory: with 400 MiB available it is capped
+    // at half (200 MiB), while 512 MiB leaves the full 256 MiB floor intact.
+    assert_eq!(
+        clamp_expert_cache_budget(Some(400 * MIB), 256, 8192),
+        200 * 1024 * 1024
+    );
+    assert_eq!(
+        clamp_expert_cache_budget(Some(64 * 1024 * MIB), 256, 8192),
+        8192 * 1024 * 1024
+    );
+    assert_eq!(
+        clamp_expert_cache_budget(Some(8 * 1024 * MIB), 256, 8192),
+        2 * 1024 * 1024 * 1024
+    );
+    assert_eq!(
+        clamp_expert_cache_budget(None, 256, 8192),
+        256 * 1024 * 1024
+    );
+}
+
+#[test]
+fn cache_budget_never_claims_a_majority_of_scarce_memory() {
+    const MIB: u64 = 1024 * 1024;
+    // A 512 MiB container with ~300 MiB available must not reserve the
+    // 256 MiB floor: the budget stays at most half of what was available.
+    for available in [100 * MIB, 300 * MIB, 500 * MIB] {
+        let budget = clamp_expert_cache_budget(Some(available), 256, 8192);
+        assert!(
+            budget as u64 <= available / 2,
+            "budget {budget} exceeds half of available {available}"
+        );
+    }
+}
+
+/// Fused reference for the grouped-gather comparison, sharing the kernels.
+#[allow(clippy::too_many_arguments)]
+fn fused_reference(
+    effective_x: &[f32],
+    x_has_topk: bool,
+    indices: &[u32],
+    weights: &[ExpertWeights],
+    bias: Option<&[f32]>,
+    bias_is_per_expert: bool,
+    topk: usize,
+    n: usize,
+    k: usize,
+) -> Vec<f32> {
+    let rows = indices.len();
+    let mut out = vec![0f32; rows * n];
+    for row in 0..rows {
+        let expert = indices[row] as usize;
+        let (blocks, scales) = weights[expert].parts();
+        let x_offset = if x_has_topk {
+            row * k
+        } else {
+            (row / topk) * k
+        };
+        for output in 0..n {
+            let mut dot = mxfp4_row_dot(
+                &effective_x[x_offset..x_offset + k],
+                &blocks[output * k / 2..(output + 1) * k / 2],
+                &scales[output * k / 32..(output + 1) * k / 32],
+            );
+            if let Some(bias) = bias {
+                let bias_offset = if bias_is_per_expert { expert * n } else { 0 };
+                dot += bias[bias_offset + output];
+            }
+            out[row * n + output] = dot;
+        }
+    }
+    out
+}
+
+#[test]
+fn grouped_gather_matches_the_fused_kernel() {
+    const EXPERTS: usize = 6;
+    const N: usize = 96;
+    const K: usize = 128;
+    const TOPK: usize = 3;
+    const TOKENS: usize = 11;
+    const ROWS: usize = TOKENS * TOPK;
+
+    let packed = pseudo_random_bytes(EXPERTS * N * K / 2, 0xfeed);
+    let scales: Vec<u8> = (0..EXPERTS * N * K / 32)
+        .map(|index| 118 + (index % 20) as u8)
+        .collect();
+    let per_slot_x: Vec<f32> = (0..ROWS * K)
+        .map(|index| ((index * 13 % 41) as f32 - 20.0) / 9.0)
+        .collect();
+    let indices: Vec<u32> = (0..ROWS)
+        .map(|row| ((row * 7 + row / TOPK) % EXPERTS) as u32)
+        .collect();
+    let per_expert_bias: Vec<f32> = (0..EXPERTS * N)
+        .map(|index| (index % 23) as f32 * 0.01)
+        .collect();
+
+    let weights: Vec<ExpertWeights> = (0..EXPERTS)
+        .map(|expert| ExpertWeights::Borrowed {
+            blocks: &packed[expert * N * K / 2..(expert + 1) * N * K / 2],
+            scales: &scales[expert * N * K / 32..(expert + 1) * N * K / 32],
+        })
+        .collect();
+    let slot_of_expert: Vec<u32> = (0..EXPERTS as u32).collect();
+
+    for x_has_topk in [true, false] {
+        let effective_x: Vec<f32> = if x_has_topk {
+            per_slot_x.clone()
+        } else {
+            // Token-major activations: each token's row feeds all its topk slots.
+            (0..TOKENS * K)
+                .map(|index| per_slot_x[(index / K) * TOPK * K + index % K])
+                .collect()
+        };
+        let expected = fused_reference(
+            &effective_x,
+            x_has_topk,
+            &indices,
+            &weights,
+            Some(&per_expert_bias),
+            true,
+            TOPK,
+            N,
+            K,
+        );
+
+        let gather = GroupedGather {
+            x: &effective_x,
+            indices: &indices,
+            weights: &weights,
+            slot_of_expert: &slot_of_expert,
+            bias: Some(&per_expert_bias),
+            bias_is_per_expert: true,
+            topk: TOPK,
+            x_has_topk,
+            n: N,
+            k: K,
+            num_experts: EXPERTS,
+        };
+        let mut grouped = vec![0f32; N * ROWS];
+        gather.run(&mut grouped);
+
+        for row in 0..ROWS {
+            for output in 0..N {
+                let actual = grouped[output * ROWS + row];
+                let expected = expected[row * N + output];
+                let tolerance = 1e-4 * (1.0 + expected.abs());
+                assert!(
+                    (actual - expected).abs() <= tolerance,
+                    "x_has_topk={x_has_topk} row {row} output {output}: {actual} vs {expected} (kernel {})",
+                    mxfp4_kernel().name()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn grouped_gather_handles_empty_routing() {
+    let gather = GroupedGather {
+        x: &[],
+        indices: &[],
+        weights: &[],
+        slot_of_expert: &[],
+        bias: None,
+        bias_is_per_expert: false,
+        topk: 4,
+        x_has_topk: false,
+        n: 8,
+        k: 32,
+        num_experts: 4,
+    };
+    let mut out = vec![0f32; 0];
+    gather.run(&mut out);
+}

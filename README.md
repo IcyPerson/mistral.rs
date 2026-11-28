@@ -163,6 +163,14 @@ mistralrs serve -m Qwen/Qwen3-Coder-Next --quant 4
 - ⭐ [Per-layer topology](https://docs.mistralrs.dev/guides/perf/topology/): Fine-tune quantization per layer for optimal quality/speed
 - ⭐ Auto-select fastest quant method for your hardware
 
+**CPU MoE (GPT-OSS MXFP4)**
+- Zero-copy routed gathers: contiguous CPU expert stacks are borrowed in place instead of being copied per token.
+- Bounded expert RAM cache with LRU eviction, lease protection and a cgroup-aware budget for device-offloaded or strided expert stacks.
+- Runtime SIMD kernel dispatch (AVX2 gather-based MXFP4 dequant dot, bit-exact scalar fallback) and Rayon-parallel decode.
+- Grouped prefill: routed rows are grouped per expert so packed weights stream once and the inner product runs as dense f32 FMA, cutting TTFT.
+- Process-wide MoE telemetry (cache hit/miss/eviction, borrowed vs copied bytes, load latency, kernel usage) plus a layer-level benchmark:
+  `cargo run --release -p mistralrs-quant --example moe_cpu_bench -- --experts 128 --n 2880 --k 2880 --topk 4` reports TTFT proxy, inter-token latency (mean/p50/p99), decode/prefill tok/s, peak RAM, zram usage, CPU utilization, cache counters, transferred bytes and load latency (`--json` for machine-readable output).
+
 **Flexibility**
 - [LoRA & X-LoRA](https://docs.mistralrs.dev/guides/customize/lora-adapters/) with per-request LoRA selection and X-LoRA adapter mixing
 - AnyMoE: Create mixture-of-experts on any base model

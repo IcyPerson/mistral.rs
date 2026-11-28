@@ -1,0 +1,299 @@
+//! Byte-bounded LRU cache of materialized expert weights.
+//!
+//! The cache serves the paths that cannot borrow weight slices in place:
+//! device-offloaded experts (transferred on first use) and strided storage.
+//! Entries are `Arc`-leased: an entry is only evictable when no request is
+//! still holding a lease, which keeps in-flight gathers safe while the total
+//! retained bytes stay within a cgroup-aware budget.
+//!
+//! The budget bounds **retained** memory only. Leases handed out but not
+//! retained (fully-leased cache, or entries too big to fit) and the loads
+//! concurrently in flight live outside it: with N workers each leasing one
+//! expert, transient memory can exceed the budget several times over. A
+//! process that must cap total expert memory needs a separate admission
+//! policy on top of this cache.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use crate::moe_cpu::stats::global_moe_cpu_stats;
+
+const MIB: usize = 1024 * 1024;
+
+/// Default lower bound of the expert cache budget.
+pub const DEFAULT_CACHE_FLOOR_MIB: usize = 256;
+/// Default upper bound of the expert cache budget.
+pub const DEFAULT_CACHE_CEIL_MIB: usize = 8192;
+
+/// Identifies one expert inside one routed layer.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ExpertKey {
+    /// Layer identity from [`crate::moe_cpu::next_layer_id`].
+    pub layer: u64,
+    /// Expert index inside the layer's stacked experts.
+    pub expert: u32,
+}
+
+struct CacheEntry {
+    blocks: Arc<[u8]>,
+    scales: Arc<[u8]>,
+    bytes: usize,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct CacheInner {
+    entries: HashMap<ExpertKey, CacheEntry>,
+    used_bytes: usize,
+}
+
+/// LRU cache retaining materialized expert tensors within a byte budget.
+pub struct ExpertRamCache {
+    inner: Mutex<CacheInner>,
+    budget_bytes: usize,
+    tick: AtomicU64,
+}
+
+/// Materialized `(blocks, scales)` byte pair leased from the cache.
+pub type LeasedExpert = (std::sync::Arc<[u8]>, std::sync::Arc<[u8]>);
+
+impl ExpertRamCache {
+    /// New cache that retains at most `budget_bytes` of expert weights.
+    pub fn new(budget_bytes: usize) -> Self {
+        Self {
+            inner: Mutex::new(CacheInner::default()),
+            budget_bytes,
+            tick: AtomicU64::new(1),
+        }
+    }
+
+    /// Configured byte budget.
+    pub fn budget_bytes(&self) -> usize {
+        self.budget_bytes
+    }
+
+    /// Bytes currently retained.
+    pub fn used_bytes(&self) -> usize {
+        self.inner.lock().map(|guard| guard.used_bytes).unwrap_or(0)
+    }
+
+    /// Number of retained experts.
+    pub fn len(&self) -> usize {
+        self.inner
+            .lock()
+            .map(|guard| guard.entries.len())
+            .unwrap_or(0)
+    }
+
+    /// Whether no expert is retained.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Drop every retained expert.
+    pub fn clear(&self) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.entries.clear();
+            guard.used_bytes = 0;
+        }
+    }
+
+    /// Return cached expert bytes, materializing them with `load` on a miss.
+    ///
+    /// `load` runs outside the cache lock, so device transfers of different
+    /// experts overlap. The result is retained only while it fits the budget
+    /// after evicting unreferenced least-recently-used entries; a result that
+    /// cannot fit is still returned, just not retained. Note that the budget
+    /// bounds retained entries only — leased-but-unretained bytes and
+    /// concurrent in-flight loads are not counted against it (see the module
+    /// docs).
+    pub fn lease<F>(&self, key: ExpertKey, load: F) -> candle_core::Result<LeasedExpert>
+    where
+        F: FnOnce() -> candle_core::Result<LeasedExpert>,
+    {
+        let stats = global_moe_cpu_stats();
+
+        if let Ok(mut guard) = self.inner.lock() {
+            let tick = self.tick.fetch_add(1, Ordering::Relaxed);
+            if let Some(entry) = guard.entries.get_mut(&key) {
+                entry.last_used = tick;
+                let blocks = entry.blocks.clone();
+                let scales = entry.scales.clone();
+                drop(guard);
+                stats.record_cache_hit();
+                return Ok((blocks, scales));
+            }
+        }
+        stats.record_cache_miss();
+
+        let started = std::time::Instant::now();
+        let (blocks, scales) = load()?;
+        stats.record_expert_load(started.elapsed().as_nanos() as u64);
+
+        let bytes = blocks.len() + scales.len();
+        if bytes == 0 || bytes > self.budget_bytes {
+            return Ok((blocks, scales));
+        }
+
+        let mut guard = self.inner.lock().map_err(|_| {
+            candle_core::Error::msg("MoE expert cache lock poisoned while inserting")
+        })?;
+        // Another thread may have inserted the same expert while we loaded it;
+        // either copy serves, so prefer the retained one and drop ours.
+        if let Some(entry) = guard.entries.get_mut(&key) {
+            let tick = self.tick.fetch_add(1, Ordering::Relaxed);
+            entry.last_used = tick;
+            let retained = (entry.blocks.clone(), entry.scales.clone());
+            drop(guard);
+            return Ok(retained);
+        }
+        while guard.used_bytes + bytes > self.budget_bytes {
+            let Some(victim) = oldest_unleased_key(&guard.entries) else {
+                // Everything is leased; hand out the loaded expert without
+                // retaining it rather than exceeding the configured budget.
+                return Ok((blocks, scales));
+            };
+            if let Some(old) = guard.entries.remove(&victim) {
+                guard.used_bytes = guard.used_bytes.saturating_sub(old.bytes);
+                stats.record_cache_eviction();
+            }
+        }
+        let tick = self.tick.fetch_add(1, Ordering::Relaxed);
+        guard.entries.insert(
+            key,
+            CacheEntry {
+                blocks: blocks.clone(),
+                scales: scales.clone(),
+                bytes,
+                last_used: tick,
+            },
+        );
+        guard.used_bytes += bytes;
+        Ok((blocks, scales))
+    }
+}
+
+/// LRU key whose blocks and scales have no outstanding leases.
+fn oldest_unleased_key(entries: &HashMap<ExpertKey, CacheEntry>) -> Option<ExpertKey> {
+    entries
+        .iter()
+        .filter(|(_, entry)| {
+            Arc::strong_count(&entry.blocks) == 1 && Arc::strong_count(&entry.scales) == 1
+        })
+        .min_by_key(|(_, entry)| entry.last_used)
+        .map(|(key, _)| key.clone())
+}
+
+/// Host memory available to the process in bytes, from `/proc/meminfo`.
+#[cfg(target_os = "linux")]
+fn host_available_bytes() -> Option<u64> {
+    let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let line = meminfo
+        .lines()
+        .find(|line| line.starts_with("MemAvailable:"))?;
+    let kb: u64 = line["MemAvailable:".len()..]
+        .trim_end_matches("kB")
+        .trim()
+        .parse()
+        .ok()?;
+    Some(kb.saturating_mul(1024))
+}
+
+/// Fallback for platforms without `/proc/meminfo`.
+#[cfg(not(target_os = "linux"))]
+fn host_available_bytes() -> Option<u64> {
+    None
+}
+
+/// cgroup v2 memory headroom for this process, when the limit is finite.
+#[cfg(target_os = "linux")]
+fn cgroup_v2_headroom_bytes() -> Option<u64> {
+    let cgroups = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    let relative = cgroups
+        .lines()
+        .find_map(|line| line.strip_prefix("0::"))?
+        .trim();
+    if relative.is_empty() {
+        return None;
+    }
+    let base = std::path::Path::new("/sys/fs/cgroup").join(relative);
+    let limit = std::fs::read_to_string(base.join("memory.max"))
+        .ok()?
+        .trim()
+        .parse::<u64>()
+        .ok()?;
+    let used = std::fs::read_to_string(base.join("memory.current"))
+        .ok()
+        .and_then(|text| text.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    Some(limit.saturating_sub(used))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn cgroup_v2_headroom_bytes() -> Option<u64> {
+    None
+}
+
+/// Memory the MoE expert cache may use: the host headroom, further limited by
+/// a finite cgroup v2 limit when one applies.
+pub fn available_ram_bytes() -> Option<u64> {
+    let host = host_available_bytes()?;
+    Some(host.min(cgroup_v2_headroom_bytes().unwrap_or(u64::MAX)))
+}
+
+/// Clamp a quarter of `available` bytes into `[floor_mib, ceil_mib]` MiB.
+///
+/// The floor itself yields to scarce memory: on a host with only a few
+/// hundred MiB free, insisting on `floor_mib` would reserve most of it for
+/// the cache and OOM the rest of the engine. The floor is therefore capped
+/// at half of `available`, so the cache never claims a majority of the
+/// memory it detected.
+pub fn clamp_expert_cache_budget(
+    available: Option<u64>,
+    floor_mib: usize,
+    ceil_mib: usize,
+) -> usize {
+    let floor_bytes = floor_mib * MIB;
+    let ceil_bytes = ceil_mib * MIB;
+    let budget = match available {
+        Some(available) => (available / 4).max(1),
+        None => floor_bytes as u64,
+    };
+    let floor = match available {
+        Some(available) => floor_bytes.min(available as usize / 2),
+        None => floor_bytes,
+    };
+    (budget as usize).clamp(floor, ceil_bytes)
+}
+
+/// Default expert cache budget for this machine.
+pub fn default_expert_cache_budget_bytes() -> usize {
+    clamp_expert_cache_budget(
+        available_ram_bytes(),
+        DEFAULT_CACHE_FLOOR_MIB,
+        DEFAULT_CACHE_CEIL_MIB,
+    )
+}
+
+static GLOBAL_CACHE: OnceLock<ExpertRamCache> = OnceLock::new();
+
+/// The process-wide expert cache, sized by [`default_expert_cache_budget_bytes`].
+pub fn global_expert_cache() -> &'static ExpertRamCache {
+    GLOBAL_CACHE.get_or_init(|| ExpertRamCache::new(default_expert_cache_budget_bytes()))
+}
+
+/// Pre-configure the process-wide expert cache budget.
+///
+/// Fails when the cache was already used. Call this before the first routed
+/// gather (for example at engine startup).
+pub fn configure_global_expert_cache(budget_bytes: usize) -> candle_core::Result<()> {
+    GLOBAL_CACHE
+        .set(ExpertRamCache::new(budget_bytes))
+        .map(|_| ())
+        .map_err(|_| {
+            candle_core::Error::msg(
+                "the global MoE expert cache was already initialized; configure it earlier",
+            )
+        })
+}
