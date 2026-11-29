@@ -434,7 +434,6 @@ fn grouped_gather_handles_empty_routing() {
     gather.run(&mut out);
 }
 
-
 #[test]
 fn expert_cache_coalesces_parallel_cold_misses_even_when_not_retained() {
     const THREADS: usize = 12;
@@ -491,7 +490,11 @@ fn expert_cache_coalesces_parallel_cold_misses_even_when_not_retained() {
         assert_eq!(cache.len(), if budget > 1 { 1 } else { 0 });
         assert_eq!(
             cache.used_bytes(),
-            if budget > 1 { BLOCK_BYTES + SCALE_BYTES } else { 0 }
+            if budget > 1 {
+                BLOCK_BYTES + SCALE_BYTES
+            } else {
+                0
+            }
         );
     }
 }
@@ -501,15 +504,10 @@ fn expert_cache_coalesces_parallel_cold_misses_even_when_not_retained() {
 fn cgroup_v2_root_and_nested_memberships_resolve_under_mount() {
     use std::path::PathBuf;
 
-    assert_eq!(
-        cgroup_v2_dir("/"),
-        Some(PathBuf::from("/sys/fs/cgroup"))
-    );
+    assert_eq!(cgroup_v2_dir("/"), Some(PathBuf::from("/sys/fs/cgroup")));
     assert_eq!(
         cgroup_v2_dir("/user.slice/user-1000.slice"),
-        Some(PathBuf::from(
-            "/sys/fs/cgroup/user.slice/user-1000.slice"
-        ))
+        Some(PathBuf::from("/sys/fs/cgroup/user.slice/user-1000.slice"))
     );
     assert_eq!(cgroup_v2_dir("/../../tmp"), None);
 }

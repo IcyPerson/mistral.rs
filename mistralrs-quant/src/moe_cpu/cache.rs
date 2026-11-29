@@ -299,9 +299,10 @@ fn cgroup_v2_dir(relative: &str) -> Option<std::path::PathBuf> {
 
     let relative = relative.trim().trim_start_matches('/');
     let relative_path = Path::new(relative);
-    if relative_path.components().any(|component| {
-        matches!(component, Component::ParentDir | Component::RootDir)
-    }) {
+    if relative_path
+        .components()
+        .any(|component| matches!(component, Component::ParentDir | Component::RootDir))
+    {
         return None;
     }
     Some(Path::new("/sys/fs/cgroup").join(relative_path))
