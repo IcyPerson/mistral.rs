@@ -1,7 +1,7 @@
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 #[cfg(target_os = "linux")]
-use super::cgroup_v2_dir;
+use super::cache::cgroup_v2_dir;
 
 use super::{
     clamp_expert_cache_budget, dot_f32, global_moe_cpu_stats, mxfp4_dequant_row, mxfp4_kernel,

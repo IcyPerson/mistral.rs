@@ -294,7 +294,7 @@ fn host_available_bytes() -> Option<u64> {
 /// Resolve a cgroup-v2 membership path under the mounted hierarchy.
 /// A membership of `/` denotes the mount root, not a missing cgroup.
 #[cfg(target_os = "linux")]
-fn cgroup_v2_dir(relative: &str) -> Option<std::path::PathBuf> {
+pub(super) fn cgroup_v2_dir(relative: &str) -> Option<std::path::PathBuf> {
     use std::path::{Component, Path};
 
     let relative = relative.trim().trim_start_matches('/');
