@@ -48,15 +48,6 @@ enum DenseStack<'a> {
     BF16(&'a [bf16]),
 }
 
-impl DenseStack<'_> {
-    fn element_size(&self) -> usize {
-        match self {
-            Self::F32(_) => 4,
-            Self::F16(_) | Self::BF16(_) => 2,
-        }
-    }
-}
-
 /// `line[row_id] = dot(x_row(row_id), weights)` for every routed row id.
 ///
 /// `x_row(row_id)` is `x[row_id * k..]` for per-route inputs and
@@ -86,9 +77,10 @@ fn dot_routed_rows(
 /// `w` is `[experts, N, K]` in f32/f16/bf16; `a` is `[T, 1, K]` (shared input)
 /// or `[T, topk, K]` (per-route input, e.g. the down projection); `indices` is
 /// `[T, topk]`. Returns `[T, topk, N]`, or `None` when the call does not fit
-/// the contract (other devices or dtypes, strided weights, rank-mismatched
-/// routing) so the caller keeps its existing path. Bias stays the caller's
-/// business, mirroring the historic gather contract.
+/// the contract (other devices or dtypes, rank-mismatched routing) so the
+/// caller keeps its existing path. A strided stack materializes one
+/// contiguous copy first — the historic `index_select` path errored on those
+/// outright. Bias stays the caller's business, mirroring the gather contract.
 ///
 /// Weights are borrowed in place: no `index_select` copies of expert matrices,
 /// and each selected expert streams through the dot kernels once per call.
@@ -103,16 +95,16 @@ pub fn try_dense_grouped_gather(
     if !matches!(w.dtype(), DType::F32 | DType::F16 | DType::BF16) || a.dtype() != w.dtype() {
         return Ok(None);
     }
-    let Some([experts, n, k]) = w.dims3().ok() else {
+    let Some((experts, n, k)) = w.dims3().ok() else {
         return Ok(None);
     };
     if experts == 0 || n == 0 || k == 0 {
         return Ok(None);
     }
-    let Some([tokens, mid, x_k]) = a.dims3().ok() else {
+    let Some((tokens, mid, x_k)) = a.dims3().ok() else {
         return Ok(None);
     };
-    let Some([index_tokens, topk]) = indices.dims2().ok() else {
+    let Some((index_tokens, topk)) = indices.dims2().ok() else {
         return Ok(None);
     };
     if index_tokens != tokens || x_k != k || topk == 0 {
@@ -147,36 +139,6 @@ pub fn try_dense_grouped_gather(
     let x_f32 = a.to_dtype(DType::F32)?.contiguous()?;
     let x_data: Vec<f32> = x_f32.flatten_all()?.to_vec1()?;
 
-    // Zero-copy borrow of the contiguous expert stack; the storage read guard
-    // stays alive for the whole gather. Strided or shared-buffer-unfriendly
-    // stacks keep the caller's existing path.
-    let (w_storage, w_layout) = w.storage_and_layout();
-    let stack = match (&*w_storage, w_layout.contiguous_offsets()) {
-        (Storage::Cpu(CpuStorage::F32(data)), Some((start, end))) => {
-            Some(DenseStack::F32(&data[start..end]))
-        }
-        (Storage::Cpu(CpuStorage::F16(data)), Some((start, end))) => {
-            Some(DenseStack::F16(&data[start..end]))
-        }
-        (Storage::Cpu(CpuStorage::BF16(data)), Some((start, end))) => {
-            Some(DenseStack::BF16(&data[start..end]))
-        }
-        _ => None,
-    };
-    let Some(stack) = stack else {
-        return Ok(None);
-    };
-    let stack_len = match &stack {
-        DenseStack::F32(data) => data.len(),
-        DenseStack::F16(data) => data.len(),
-        DenseStack::BF16(data) => data.len(),
-    };
-    let expert_stride = experts.checked_mul(n).and_then(|value| value.checked_mul(k));
-    if expert_stride != Some(stack_len) {
-        return Ok(None);
-    }
-    let expert_stride = expert_stride.expect("checked against the borrowed length");
-
     // Counting sort of routed rows by expert id.
     let mut offsets = vec![0u32; experts + 1];
     for &expert in &indices_data {
@@ -198,93 +160,126 @@ pub fn try_dense_grouped_gather(
     let routed_experts = (0..experts)
         .filter(|&expert| offsets[expert] != offsets[expert + 1])
         .count();
-    stats.record_borrowed_bytes(
-        routed_experts as u64 * (n as u64 * k as u64 * stack.element_size() as u64),
-    );
+    let element_size = match w.dtype() {
+        DType::F32 => 4,
+        _ => 2,
+    };
+    stats
+        .record_borrowed_bytes(routed_experts as u64 * (n as u64 * k as u64 * element_size as u64));
 
-    let mut out_n_major = vec![0f32; out_len];
-    let expert_stride = n * k;
-    if rows > 0 {
-        for expert in 0..experts {
-            let start = offsets[expert] as usize;
-            let end = offsets[expert + 1] as usize;
-            if start == end {
-                continue;
+    // One gather over whatever contiguous float stack backs `weights`: borrow
+    // the storage zero-copy (the read guard stays alive for the whole gather),
+    // stream each selected expert once through the counting-sorted rows, and
+    // allocate only the `[tokens, topk, N]` output.
+    let gather_over = |weights: &Tensor| -> Result<Option<Tensor>> {
+        let (w_storage, w_layout) = weights.storage_and_layout();
+        let stack = match (&*w_storage, w_layout.contiguous_offsets()) {
+            (Storage::Cpu(CpuStorage::F32(data)), Some((start, end))) => {
+                Some(DenseStack::F32(&data[start..end]))
             }
-            let routed = &rows_by_expert[start..end];
-            let weight_base = expert * expert_stride;
-            out_n_major
-                .par_chunks_mut(DENSE_BLOCK_N * rows)
-                .enumerate()
-                .for_each(|(chunk_idx, chunk)| {
-                    let n0 = chunk_idx * DENSE_BLOCK_N;
-                    let n_count = chunk.len() / rows;
-                    CONVERT_SCRATCH.with(|cell| {
-                        let mut scratch = cell.borrow_mut();
-                        for n_local in 0..n_count {
-                            let output_row = n0 + n_local;
-                            let row_offset = weight_base + output_row * k;
-                            let line = &mut chunk[n_local * rows..(n_local + 1) * rows];
-                            match &stack {
-                                DenseStack::F32(data) => dot_routed_rows(
-                                    line,
-                                    routed,
-                                    &x_data,
-                                    k,
-                                    topk,
-                                    x_has_topk,
-                                    &data[row_offset..row_offset + k],
-                                ),
-                                DenseStack::F16(data) => {
-                                    scratch.resize(k, 0.0);
-                                    for (dst, src) in scratch
-                                        .iter_mut()
-                                        .zip(&data[row_offset..row_offset + k])
-                                    {
-                                        *dst = src.to_f32();
-                                    }
-                                    dot_routed_rows(
+            (Storage::Cpu(CpuStorage::F16(data)), Some((start, end))) => {
+                Some(DenseStack::F16(&data[start..end]))
+            }
+            (Storage::Cpu(CpuStorage::BF16(data)), Some((start, end))) => {
+                Some(DenseStack::BF16(&data[start..end]))
+            }
+            _ => None,
+        };
+        let Some(stack) = stack else {
+            return Ok(None);
+        };
+        let stack_len = match &stack {
+            DenseStack::F32(data) => data.len(),
+            DenseStack::F16(data) => data.len(),
+            DenseStack::BF16(data) => data.len(),
+        };
+        if stack_len != experts * n * k {
+            return Ok(None);
+        }
+
+        let mut out_n_major = vec![0f32; out_len];
+        let expert_stride = n * k;
+        if rows > 0 {
+            for expert in 0..experts {
+                let start = offsets[expert] as usize;
+                let end = offsets[expert + 1] as usize;
+                if start == end {
+                    continue;
+                }
+                let routed = &rows_by_expert[start..end];
+                let weight_base = expert * expert_stride;
+                out_n_major
+                    .par_chunks_mut(DENSE_BLOCK_N * rows)
+                    .enumerate()
+                    .for_each(|(chunk_idx, chunk)| {
+                        let n0 = chunk_idx * DENSE_BLOCK_N;
+                        let n_count = chunk.len() / rows;
+                        CONVERT_SCRATCH.with(|cell| {
+                            let mut scratch = cell.borrow_mut();
+                            for n_local in 0..n_count {
+                                let output_row = n0 + n_local;
+                                let row_offset = weight_base + output_row * k;
+                                let line = &mut chunk[n_local * rows..(n_local + 1) * rows];
+                                match &stack {
+                                    DenseStack::F32(data) => dot_routed_rows(
                                         line,
                                         routed,
                                         &x_data,
                                         k,
                                         topk,
                                         x_has_topk,
-                                        &scratch,
-                                    );
-                                }
-                                DenseStack::BF16(data) => {
-                                    scratch.resize(k, 0.0);
-                                    for (dst, src) in scratch
-                                        .iter_mut()
-                                        .zip(&data[row_offset..row_offset + k])
-                                    {
-                                        *dst = src.to_f32();
+                                        &data[row_offset..row_offset + k],
+                                    ),
+                                    DenseStack::F16(data) => {
+                                        scratch.resize(k, 0.0);
+                                        for (dst, src) in scratch
+                                            .iter_mut()
+                                            .zip(&data[row_offset..row_offset + k])
+                                        {
+                                            *dst = src.to_f32();
+                                        }
+                                        dot_routed_rows(
+                                            line, routed, &x_data, k, topk, x_has_topk, &scratch,
+                                        );
                                     }
-                                    dot_routed_rows(
-                                        line,
-                                        routed,
-                                        &x_data,
-                                        k,
-                                        topk,
-                                        x_has_topk,
-                                        &scratch,
-                                    );
+                                    DenseStack::BF16(data) => {
+                                        scratch.resize(k, 0.0);
+                                        for (dst, src) in scratch
+                                            .iter_mut()
+                                            .zip(&data[row_offset..row_offset + k])
+                                        {
+                                            *dst = src.to_f32();
+                                        }
+                                        dot_routed_rows(
+                                            line, routed, &x_data, k, topk, x_has_topk, &scratch,
+                                        );
+                                    }
                                 }
                             }
-                        }
+                        });
                     });
-                });
+            }
         }
-    }
 
-    Ok(Some(
-        Tensor::from_vec(out_n_major, (n, rows), &Device::Cpu)?
-            .t()?
-            .contiguous()?
-            .to_dtype(a.dtype())?
-            .reshape((tokens, topk, n))?,
-    ))
+        Ok(Some(
+            Tensor::from_vec(out_n_major, (n, rows), &Device::Cpu)?
+                .t()?
+                .contiguous()?
+                .to_dtype(a.dtype())?
+                .reshape((tokens, topk, n))?,
+        ))
+    };
+
+    if let Some(output) = gather_over(w)? {
+        return Ok(Some(output));
+    }
+    // A strided stack never had a working CPU routed path — `index_select`
+    // requires contiguous storage — so materialize one contiguous copy of
+    // the expert stack instead of erroring, and gather through the borrowed
+    // view of that copy.
+    let contiguous = w.contiguous()?;
+    stats.record_copied_bytes((experts * n * k) as u64 * element_size as u64);
+    gather_over(&contiguous)
 }
 
 #[cfg(test)]
@@ -327,6 +322,7 @@ mod tests {
 
     /// Naive f32 reference over the same contract as the kernel: `mid` is 1 for
     /// a shared input or `topk` for a per-route input.
+    #[allow(clippy::too_many_arguments)]
     fn naive_reference(
         w: &[f32],
         experts: usize,
@@ -370,36 +366,36 @@ mod tests {
         }
     }
 
-    fn expected_for(
-        w: &Tensor,
-        x: &Tensor,
-        indices: &Tensor,
-        dtype: DType,
-    ) -> Result<Vec<f32>> {
-        let [experts, n, k] = w.dims3()?;
-        let [tokens, mid, _] = x.dims3()?;
-        let [index_tokens, topk] = indices.dims2()?;
+    fn expected_for(w: &Tensor, x: &Tensor, indices: &Tensor, dtype: DType) -> Result<Vec<f32>> {
+        let (experts, n, k) = w.dims3()?;
+        let (tokens, mid, _) = x.dims3()?;
+        let (index_tokens, topk) = indices.dims2()?;
         assert_eq!(index_tokens, tokens);
         let w_f32: Vec<f32> = w.to_dtype(DType::F32)?.flatten_all()?.to_vec1()?;
         let x_f32: Vec<f32> = x.to_dtype(DType::F32)?.flatten_all()?.to_vec1()?;
         let indices_data: Vec<u32> = indices.flatten_all()?.to_vec1()?;
         let expected = naive_reference(
-            &w_f32, experts, n, k, &x_f32, tokens, mid, topk, &indices_data,
+            &w_f32,
+            experts,
+            n,
+            k,
+            &x_f32,
+            tokens,
+            mid,
+            topk,
+            &indices_data,
         );
         // Mimic the output dtype conversion so half-precision rounding is
         // compared like for like.
-        Ok(Tensor::from_vec(expected, (tokens * topk, n), &Device::Cpu)?
+        Tensor::from_vec(expected, (tokens * topk, n), &Device::Cpu)?
             .to_dtype(dtype)?
             .to_dtype(DType::F32)?
             .flatten_all()?
-            .to_vec1()?)
+            .to_vec1()
     }
 
     fn actual_f32(output: &Tensor) -> Result<Vec<f32>> {
-        Ok(output
-            .to_dtype(DType::F32)?
-            .flatten_all()?
-            .to_vec1()?)
+        output.to_dtype(DType::F32)?.flatten_all()?.to_vec1()
     }
 
     #[test]
@@ -414,10 +410,8 @@ mod tests {
 
             // Shared input `[T, 1, K]`: one row per token serves all topk experts.
             let x_shared = shared_input(TOKENS, K, dtype)?;
-            let out_shared =
-                try_dense_grouped_gather(&w, &x_shared, &indices)?.expect(
-                    "the dense path serves the shared input layout",
-                );
+            let out_shared = try_dense_grouped_gather(&w, &x_shared, &indices)?
+                .expect("the dense path serves the shared input layout");
             assert_eq!(out_shared.dims(), &[TOKENS, TOPK, N]);
             assert_eq!(out_shared.dtype(), dtype);
             assert_close_relative(
@@ -431,10 +425,8 @@ mod tests {
                 .broadcast_as((TOKENS, TOPK, K))?
                 .contiguous()?
                 .to_dtype(dtype)?;
-            let out_routed =
-                try_dense_grouped_gather(&w, &x_routed, &indices)?.expect(
-                    "the dense path serves the per-route input layout",
-                );
+            let out_routed = try_dense_grouped_gather(&w, &x_routed, &indices)?
+                .expect("the dense path serves the per-route input layout");
             assert_eq!(out_routed.dims(), &[TOKENS, TOPK, N]);
             assert_close_relative(
                 &actual_f32(&out_routed)?,
@@ -455,8 +447,7 @@ mod tests {
             &Device::Cpu,
         )?;
         let x = shared_input(TOKENS, K, DType::F32)?;
-        let out =
-            try_dense_grouped_gather(&w, &x, &indices)?.expect("all rows on one expert");
+        let out = try_dense_grouped_gather(&w, &x, &indices)?.expect("all rows on one expert");
         assert_close_relative(
             &actual_f32(&out)?,
             &expected_for(&w, &x, &indices, DType::F32)?,
@@ -478,24 +469,20 @@ mod tests {
     #[test]
     fn dense_gather_rejects_out_of_range_expert() -> Result<()> {
         let w = stack_tensor(EXPERTS, N, K, DType::F32)?;
-        let indices = Tensor::from_vec(
-            vec![0u32, EXPERTS as u32],
-            (1, 2),
-            &Device::Cpu,
-        )?;
+        let indices = Tensor::from_vec(vec![0u32, EXPERTS as u32], (1, 2), &Device::Cpu)?;
         let x = shared_input(1, K, DType::F32)?;
         assert!(try_dense_grouped_gather(&w, &x, &indices).is_err());
         Ok(())
     }
 
     fn unquant_layer(w: Tensor, bias: Option<Tensor>) -> Result<crate::UnquantLinear> {
-        <crate::UnquantLinear as QuantMethod>::new(QuantMethodConfig::Unquantized(
-            Linear::new(w, bias),
-        ))
+        <crate::UnquantLinear as QuantMethod>::new(QuantMethodConfig::Unquantized(Linear::new(
+            w, bias,
+        )))
     }
 
     #[test]
-    fn dense_gather_falls_back_for_strided_stacks() -> Result<()> {
+    fn dense_gather_serves_strided_stacks_through_a_copy() -> Result<()> {
         let contiguous = stack_tensor(EXPERTS, N, K, DType::F32)?;
         let strided = contiguous.transpose(0, 2)?.contiguous()?.transpose(0, 2)?;
         assert_eq!(strided.dims(), contiguous.dims());
@@ -504,10 +491,20 @@ mod tests {
 
         let indices = routing(TOKENS, TOPK, EXPERTS)?;
         let x = shared_input(TOKENS, K, DType::F32)?;
-        assert!(try_dense_grouped_gather(&strided, &x, &indices)?.is_none());
+        let expected = try_dense_grouped_gather(&contiguous, &x, &indices)?
+            .expect("contiguous stacks borrow zero-copy");
+        let actual = try_dense_grouped_gather(&strided, &x, &indices)?
+            .expect("strided stacks materialize one contiguous copy");
+        assert_close_relative(
+            &actual_f32(&actual)?,
+            &actual_f32(&expected)?,
+            1e-6 * K as f32 + 1e-4,
+        );
 
-        // The layer still serves a strided stack through the fallback path.
-        let contiguous_layer = unquant_layer(contiguous.clone(), None)?;
+        // The layer serves both stacks identically, bias included. The
+        // historic path errored on the strided stack outright
+        // (`index_select` requires contiguous storage).
+        let contiguous_layer = unquant_layer(contiguous, None)?;
         let strided_layer = unquant_layer(strided, None)?;
         let expected = contiguous_layer.gather_forward(&x, &indices)?;
         let actual = strided_layer.gather_forward(&x, &indices)?;
@@ -561,7 +558,9 @@ mod tests {
 
         // Shared bias `[N]`.
         let shared_bias = Tensor::from_vec(
-            (0..N).map(|index| (index % 17) as f32 * 0.5).collect::<Vec<_>>(),
+            (0..N)
+                .map(|index| (index % 17) as f32 * 0.5)
+                .collect::<Vec<_>>(),
             N,
             &Device::Cpu,
         )?;
@@ -600,7 +599,9 @@ mod tests {
         let after = stats.snapshot();
         assert!(after.bytes_borrowed_mib > before.bytes_borrowed_mib);
         assert!(after.grouped_calls > before.grouped_calls);
-        assert_eq!(after.grouped_rows - before.grouped_rows, (TOKENS * TOPK) as u64);
+        // Parallel tests share the process-wide counters, so this gather's rows
+        // must be included in the delta but other tests' rows may be too.
+        assert!(after.grouped_rows - before.grouped_rows >= (TOKENS * TOPK) as u64);
         Ok(())
     }
 
@@ -617,7 +618,9 @@ mod tests {
         let w = stack_tensor(BENCH_EXPERTS, BENCH_N, BENCH_K, DType::F32)?;
         let decode_x = shared_input(1, BENCH_K, DType::F32)?;
         let decode_indices = Tensor::from_vec(
-            (0..BENCH_TOPK).map(|slot| (slot * 5) as u32 % BENCH_EXPERTS as u32).collect::<Vec<_>>(),
+            (0..BENCH_TOPK)
+                .map(|slot| (slot * 5) as u32 % BENCH_EXPERTS as u32)
+                .collect::<Vec<_>>(),
             (1, BENCH_TOPK),
             &Device::Cpu,
         )?;
@@ -639,7 +642,7 @@ mod tests {
                 .unsqueeze(1)?
                 .matmul(&selected.transpose(1, 2)?)?
                 .squeeze(1)?;
-            Ok(out.reshape((tokens, topk, BENCH_N))?)
+            out.reshape((tokens, topk, BENCH_N))
         };
 
         // Correctness gates before any timing.
@@ -693,8 +696,7 @@ mod tests {
         let decode_ms = decode_times[ITERATIONS / 2];
         let legacy_prefill_ms = legacy_prefill_times[ITERATIONS / 2];
         let prefill_ms = prefill_times[ITERATIONS / 2];
-        let borrowed_mib =
-            BENCH_TOPK as f64 * (BENCH_N * BENCH_K * 4) as f64 / (1024.0 * 1024.0);
+        let borrowed_mib = BENCH_TOPK as f64 * (BENCH_N * BENCH_K * 4) as f64 / (1024.0 * 1024.0);
         eprintln!(
             "Dense CPU MoE gather: legacy_decode_ms={legacy_decode_ms:.2}, dense_decode_ms={decode_ms:.2}, decode_speedup={:.2}x, legacy_prefill_ms={legacy_prefill_ms:.2}, dense_prefill_ms={prefill_ms:.2}, prefill_speedup={:.2}x, prefill_tok_s={:.1}, borrowed_per_decode_call={borrowed_mib:.1}MiB (0 copied)",
             legacy_decode_ms / decode_ms,
