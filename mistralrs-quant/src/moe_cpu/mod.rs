@@ -12,9 +12,11 @@
 //!    ([`default_expert_cache_budget_bytes`]).
 //! 3. **Kernel dispatch** ([`simd`]): AVX2 gather-based MXFP4 dots with a
 //!    bit-exact scalar fallback, selected once per host.
-//! 4. **Grouped prefill** ([`grouped`]): routed rows are grouped per expert so
-//!    packed weights stream once and the inner product runs as dense f32 FMA,
-//!    cutting TTFT-critical prefill time.
+//! 4. **Grouped execution** ([`grouped`], [`dense`]): routed rows are grouped
+//!    per expert so weights stream once and the inner product runs as dense
+//!    f32 FMA, cutting TTFT-critical prefill time. Packed MXFP4 stacks run
+//!    [`grouped`] above a rows-per-expert threshold; dense f32/f16/bf16
+//!    stacks (every safetensors MoE checkpoint) always run [`dense`].
 //! 5. **Telemetry** ([`stats`]): cache hit/miss/eviction, borrowed versus
 //!    copied bytes, expert load latency and per-kernel row counters; see
 //!    `examples/moe_cpu_bench.rs` for the metric harness.
@@ -24,6 +26,7 @@
 //! MXFP8, GGUF) can plug in their own `dequant_row` kernel.
 
 mod cache;
+mod dense;
 mod grouped;
 mod simd;
 mod stats;
@@ -36,6 +39,7 @@ pub use cache::{
     default_expert_cache_budget_bytes, global_expert_cache, ExpertKey, ExpertRamCache,
     DEFAULT_CACHE_CEIL_MIB, DEFAULT_CACHE_FLOOR_MIB,
 };
+pub use dense::try_dense_grouped_gather;
 pub use grouped::{GroupedGather, GROUPED_MIN_ROWS_PER_EXPERT};
 pub use simd::{
     dot_f32, mxfp4_dequant_row, mxfp4_kernel, mxfp4_kernel_is_simd, mxfp4_row_dot,
