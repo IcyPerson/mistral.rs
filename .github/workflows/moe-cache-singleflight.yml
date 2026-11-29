@@ -1,0 +1,45 @@
+name: MoE cache single-flight and cgroup regression
+
+on:
+  push:
+    branches:
+      - perf/moe-cache-singleflight-20261129
+  pull_request:
+    branches:
+      - master
+    paths:
+      - mistralrs-quant/src/moe_cpu/cache.rs
+      - mistralrs-quant/src/moe_cpu/tests.rs
+      - .github/workflows/moe-cache-singleflight.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: moe-cache-singleflight-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cache-regression:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_TERM_COLOR: always
+      CARGO_NET_RETRY: "5"
+      CARGO_HTTP_TIMEOUT: "120"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: rustfmt --edition 2021 --check --config skip_children=true mistralrs-quant/src/moe_cpu/cache.rs mistralrs-quant/src/moe_cpu/tests.rs
+      - name: Test concurrent cold-miss coalescing
+        run: cargo test --locked -p mistralrs-quant expert_cache_coalesces_parallel_cold_misses_even_when_not_retained
+      - name: Test cgroup-v2 root resolution
+        run: cargo test --locked -p mistralrs-quant cgroup_v2_root_and_nested_memberships_resolve_under_mount
+      - name: Run quantization crate regression suite
+        run: cargo test --locked -p mistralrs-quant
+      - name: Run quantization crate Clippy
+        run: cargo clippy --locked -p mistralrs-quant --all-targets -- -D warnings

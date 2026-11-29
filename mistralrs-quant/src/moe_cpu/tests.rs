@@ -1,5 +1,8 @@
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
+#[cfg(target_os = "linux")]
+use super::cgroup_v2_dir;
+
 use super::{
     clamp_expert_cache_budget, dot_f32, global_moe_cpu_stats, mxfp4_dequant_row, mxfp4_kernel,
     mxfp4_row_dot, set_mxfp4_kernel, ExpertKey, ExpertRamCache, ExpertWeights, GroupedGather,
@@ -429,4 +432,84 @@ fn grouped_gather_handles_empty_routing() {
     };
     let mut out = vec![0f32; 0];
     gather.run(&mut out);
+}
+
+
+#[test]
+fn expert_cache_coalesces_parallel_cold_misses_even_when_not_retained() {
+    const THREADS: usize = 12;
+    const BLOCK_BYTES: usize = 4096;
+    const SCALE_BYTES: usize = 1024;
+
+    // Exercise both a cacheable expert and one larger than the entire budget.
+    for budget in [BLOCK_BYTES + SCALE_BYTES, 1] {
+        let cache = Arc::new(ExpertRamCache::new(budget));
+        let barrier = Arc::new(std::sync::Barrier::new(THREADS));
+        let load_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let key = ExpertKey {
+            layer: 91,
+            expert: 7,
+        };
+
+        let workers = (0..THREADS)
+            .map(|_| {
+                let cache = Arc::clone(&cache);
+                let barrier = Arc::clone(&barrier);
+                let load_count = Arc::clone(&load_count);
+                let key = key.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    cache
+                        .lease(key, || {
+                            load_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            // Keep the first miss open so other workers can join it.
+                            std::thread::sleep(std::time::Duration::from_millis(40));
+                            Ok((
+                                Arc::<[u8]>::from(vec![0x2a; BLOCK_BYTES]),
+                                Arc::<[u8]>::from(vec![0x11; SCALE_BYTES]),
+                            ))
+                        })
+                        .unwrap()
+                })
+            })
+            .collect::<Vec<_>>();
+
+        let outputs = workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            load_count.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "same-key concurrent misses must perform exactly one materialization"
+        );
+        assert!(outputs.iter().all(|(blocks, scales)| {
+            blocks.as_ref() == [0x2a; BLOCK_BYTES].as_slice()
+                && scales.as_ref() == [0x11; SCALE_BYTES].as_slice()
+        }));
+        assert_eq!(cache.len(), if budget > 1 { 1 } else { 0 });
+        assert_eq!(
+            cache.used_bytes(),
+            if budget > 1 { BLOCK_BYTES + SCALE_BYTES } else { 0 }
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cgroup_v2_root_and_nested_memberships_resolve_under_mount() {
+    use std::path::PathBuf;
+
+    assert_eq!(
+        cgroup_v2_dir("/"),
+        Some(PathBuf::from("/sys/fs/cgroup"))
+    );
+    assert_eq!(
+        cgroup_v2_dir("/user.slice/user-1000.slice"),
+        Some(PathBuf::from(
+            "/sys/fs/cgroup/user.slice/user-1000.slice"
+        ))
+    );
+    assert_eq!(cgroup_v2_dir("/../../tmp"), None);
 }

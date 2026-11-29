@@ -15,7 +15,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use crate::moe_cpu::stats::global_moe_cpu_stats;
 
@@ -42,10 +42,50 @@ struct CacheEntry {
     last_used: u64,
 }
 
+type SharedLoadResult = std::result::Result<LeasedExpert, Arc<str>>;
+
+/// Shares one cold materialization among concurrent requests for the same expert.
+/// The gate keeps the result available to waiters even when the cache cannot
+/// retain the expert because it exceeds the budget or all entries are leased.
+#[derive(Default)]
+struct InFlightLoad {
+    result: Mutex<Option<SharedLoadResult>>,
+    ready: Condvar,
+}
+
+impl InFlightLoad {
+    fn wait(&self) -> candle_core::Result<LeasedExpert> {
+        let mut result = self
+            .result
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while result.is_none() {
+            result = self
+                .ready
+                .wait(result)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        match result.as_ref().expect("load result was checked") {
+            Ok((blocks, scales)) => Ok((blocks.clone(), scales.clone())),
+            Err(message) => Err(candle_core::Error::msg(message.to_string())),
+        }
+    }
+
+    fn complete(&self, result: SharedLoadResult) {
+        let mut slot = self
+            .result
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *slot = Some(result);
+        self.ready.notify_all();
+    }
+}
+
 #[derive(Default)]
 struct CacheInner {
     entries: HashMap<ExpertKey, CacheEntry>,
     used_bytes: usize,
+    in_flight: HashMap<ExpertKey, Arc<InFlightLoad>>,
 }
 
 /// LRU cache retaining materialized expert tensors within a byte budget.
@@ -113,8 +153,14 @@ impl ExpertRamCache {
         F: FnOnce() -> candle_core::Result<LeasedExpert>,
     {
         let stats = global_moe_cpu_stats();
+        let mut load = Some(load);
 
-        if let Ok(mut guard) = self.inner.lock() {
+        // Same-key misses share one cold load. Different keys still load
+        // concurrently because the materializer runs outside the cache lock.
+        let (in_flight, is_loader) = {
+            let mut guard = self.inner.lock().map_err(|_| {
+                candle_core::Error::msg("MoE expert cache lock poisoned during lookup")
+            })?;
             let tick = self.tick.fetch_add(1, Ordering::Relaxed);
             if let Some(entry) = guard.entries.get_mut(&key) {
                 entry.last_used = tick;
@@ -124,53 +170,92 @@ impl ExpertRamCache {
                 stats.record_cache_hit();
                 return Ok((blocks, scales));
             }
+            stats.record_cache_miss();
+
+            if let Some(in_flight) = guard.in_flight.get(&key) {
+                (Arc::clone(in_flight), false)
+            } else {
+                let in_flight = Arc::new(InFlightLoad::default());
+                guard.in_flight.insert(key.clone(), Arc::clone(&in_flight));
+                (in_flight, true)
+            }
+        };
+
+        if !is_loader {
+            return in_flight.wait();
         }
-        stats.record_cache_miss();
 
         let started = std::time::Instant::now();
-        let (blocks, scales) = load()?;
-        stats.record_expert_load(started.elapsed().as_nanos() as u64);
+        let loaded = load.take().expect("the elected loader owns the closure")();
+        match loaded {
+            Err(error) => {
+                in_flight.complete(Err(Arc::<str>::from(error.to_string())));
+                self.finish_in_flight(&key, &in_flight);
+                Err(error)
+            }
+            Ok((blocks, scales)) => {
+                stats.record_expert_load(started.elapsed().as_nanos() as u64);
+                let bytes = blocks.len().saturating_add(scales.len());
 
-        let bytes = blocks.len() + scales.len();
-        if bytes == 0 || bytes > self.budget_bytes {
-            return Ok((blocks, scales));
-        }
+                // The byte budget caps retained memory. Single-flight also
+                // prevents simultaneous requests for one oversized/unretained
+                // expert from each allocating a separate copy.
+                let retain_result = (|| -> candle_core::Result<()> {
+                    if bytes == 0 || bytes > self.budget_bytes {
+                        return Ok(());
+                    }
 
-        let mut guard = self.inner.lock().map_err(|_| {
-            candle_core::Error::msg("MoE expert cache lock poisoned while inserting")
-        })?;
-        // Another thread may have inserted the same expert while we loaded it;
-        // either copy serves, so prefer the retained one and drop ours.
-        if let Some(entry) = guard.entries.get_mut(&key) {
-            let tick = self.tick.fetch_add(1, Ordering::Relaxed);
-            entry.last_used = tick;
-            let retained = (entry.blocks.clone(), entry.scales.clone());
-            drop(guard);
-            return Ok(retained);
-        }
-        while guard.used_bytes + bytes > self.budget_bytes {
-            let Some(victim) = oldest_unleased_key(&guard.entries) else {
-                // Everything is leased; hand out the loaded expert without
-                // retaining it rather than exceeding the configured budget.
-                return Ok((blocks, scales));
-            };
-            if let Some(old) = guard.entries.remove(&victim) {
-                guard.used_bytes = guard.used_bytes.saturating_sub(old.bytes);
-                stats.record_cache_eviction();
+                    let mut guard = self.inner.lock().map_err(|_| {
+                        candle_core::Error::msg("MoE expert cache lock poisoned while inserting")
+                    })?;
+                    while guard.used_bytes.saturating_add(bytes) > self.budget_bytes {
+                        let Some(victim) = oldest_unleased_key(&guard.entries) else {
+                            // Everything is leased; serve this shared load without
+                            // retaining it rather than exceeding the byte budget.
+                            return Ok(());
+                        };
+                        if let Some(old) = guard.entries.remove(&victim) {
+                            guard.used_bytes = guard.used_bytes.saturating_sub(old.bytes);
+                            stats.record_cache_eviction();
+                        }
+                    }
+
+                    let tick = self.tick.fetch_add(1, Ordering::Relaxed);
+                    guard.entries.insert(
+                        key.clone(),
+                        CacheEntry {
+                            blocks: blocks.clone(),
+                            scales: scales.clone(),
+                            bytes,
+                            last_used: tick,
+                        },
+                    );
+                    guard.used_bytes = guard.used_bytes.saturating_add(bytes);
+                    Ok(())
+                })();
+
+                // Publish before removing the in-flight marker. A new request
+                // sees either the retained entry or this completed shared load.
+                in_flight.complete(Ok((blocks.clone(), scales.clone())));
+                self.finish_in_flight(&key, &in_flight);
+                retain_result?;
+                Ok((blocks, scales))
             }
         }
-        let tick = self.tick.fetch_add(1, Ordering::Relaxed);
-        guard.entries.insert(
-            key,
-            CacheEntry {
-                blocks: blocks.clone(),
-                scales: scales.clone(),
-                bytes,
-                last_used: tick,
-            },
-        );
-        guard.used_bytes += bytes;
-        Ok((blocks, scales))
+    }
+
+    fn finish_in_flight(&self, key: &ExpertKey, in_flight: &Arc<InFlightLoad>) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard
+            .in_flight
+            .get(key)
+            .is_some_and(|current| Arc::ptr_eq(current, in_flight))
+        {
+            guard.in_flight.remove(key);
+        }
     }
 }
 
@@ -206,6 +291,22 @@ fn host_available_bytes() -> Option<u64> {
     None
 }
 
+/// Resolve a cgroup-v2 membership path under the mounted hierarchy.
+/// A membership of `/` denotes the mount root, not a missing cgroup.
+#[cfg(target_os = "linux")]
+fn cgroup_v2_dir(relative: &str) -> Option<std::path::PathBuf> {
+    use std::path::{Component, Path};
+
+    let relative = relative.trim().trim_start_matches('/');
+    let relative_path = Path::new(relative);
+    if relative_path.components().any(|component| {
+        matches!(component, Component::ParentDir | Component::RootDir)
+    }) {
+        return None;
+    }
+    Some(Path::new("/sys/fs/cgroup").join(relative_path))
+}
+
 /// cgroup v2 memory headroom for this process, when the limit is finite.
 #[cfg(target_os = "linux")]
 fn cgroup_v2_headroom_bytes() -> Option<u64> {
@@ -214,10 +315,7 @@ fn cgroup_v2_headroom_bytes() -> Option<u64> {
         .lines()
         .find_map(|line| line.strip_prefix("0::"))?
         .trim();
-    if relative.is_empty() {
-        return None;
-    }
-    let base = std::path::Path::new("/sys/fs/cgroup").join(relative);
+    let base = cgroup_v2_dir(relative)?;
     let limit = std::fs::read_to_string(base.join("memory.max"))
         .ok()?
         .trim()
