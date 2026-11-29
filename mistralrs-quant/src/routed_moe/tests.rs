@@ -341,7 +341,6 @@ fn cpu_weighted_reduce_benchmark() -> Result<()> {
     Ok(())
 }
 
-
 #[test]
 fn cpu_weighted_reduce_handles_strided_routing_and_rejects_shape_mismatch() -> Result<()> {
     let device = Device::Cpu;
