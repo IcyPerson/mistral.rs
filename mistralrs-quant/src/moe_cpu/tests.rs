@@ -512,7 +512,6 @@ fn cgroup_v2_root_and_nested_memberships_resolve_under_mount() {
     assert_eq!(cgroup_v2_dir("/../../tmp"), None);
 }
 
-
 #[test]
 fn expert_cache_wakes_waiters_when_materializer_panics() {
     const WAITERS: usize = 8;
