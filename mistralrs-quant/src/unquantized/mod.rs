@@ -265,6 +265,22 @@ impl QuantMethod for UnquantLinear {
     }
 
     fn gather_forward_raw(&self, a: &Tensor, indices: &Tensor) -> Result<Tensor> {
+        // Dense CPU expert stacks route through the zero-copy grouped gather:
+        // every routed (token, expert) pair used to copy a full expert matrix
+        // through `index_select` before a batched matmul over the copies could
+        // run, so decode copied `topk` expert matrices per projection and
+        // prefill copied `tokens * topk`. Shapes the grouped gather cannot
+        // serve keep this legacy path.
+        if self.w.device().is_cpu()
+            && a.device().is_cpu()
+            && self.w.dtype() == a.dtype()
+            && matches!(self.w.dtype(), DType::F32 | DType::F16 | DType::BF16)
+        {
+            if let Some(output) = crate::moe_cpu::try_dense_grouped_gather(&self.w, a, indices)? {
+                return self.add_gather_bias(output, indices);
+            }
+        }
+
         // Weights are [num_experts, out_features, in_features]
         // For Metal path:
         //   - a: (b_size, seq_len, 1, 1, hidden_dim) - 5D
@@ -920,7 +936,7 @@ mod tests {
         let weight = Tensor::zeros((2, 65), DType::BF16, &device)?;
         let layer = <UnquantLinear as QuantMethod>::new(QuantMethodConfig::Unquantized(
             Linear::new(weight, None),
-        ))?;
+        )?);
         let mut tensors = crate::uqff_version_tensors();
         tensors.extend(layer.serialize_uqff("test.linear", IsqType::AFQ3)?);
         let stamp = std::time::SystemTime::now()
