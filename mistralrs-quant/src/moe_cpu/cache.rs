@@ -207,9 +207,7 @@ impl ExpertRamCache {
         let loaded = match loaded {
             Ok(loaded) => loaded,
             Err(payload) => {
-                in_flight.complete(Err(Arc::<str>::from(
-                    "MoE expert materialization panicked",
-                )));
+                in_flight.complete(Err(Arc::<str>::from("MoE expert materialization panicked")));
                 self.finish_in_flight(&key, &in_flight);
                 std::panic::resume_unwind(payload);
             }
