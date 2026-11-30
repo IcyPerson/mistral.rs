@@ -511,3 +511,97 @@ fn cgroup_v2_root_and_nested_memberships_resolve_under_mount() {
     );
     assert_eq!(cgroup_v2_dir("/../../tmp"), None);
 }
+
+
+#[test]
+fn expert_cache_wakes_waiters_when_materializer_panics() {
+    const WAITERS: usize = 8;
+
+    let cache = Arc::new(ExpertRamCache::new(1024));
+    let key = ExpertKey {
+        layer: 92,
+        expert: 11,
+    };
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+    let loader_cache = Arc::clone(&cache);
+    let loader_key = key.clone();
+    let loader = std::thread::spawn(move || {
+        loader_cache.lease(loader_key, || {
+            entered_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            panic!("synthetic expert materialization panic");
+        })
+    });
+
+    entered_rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("loader did not enter the materializer");
+
+    let fallback_loads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (waiter_tx, waiter_rx) = std::sync::mpsc::channel();
+    let waiters = (0..WAITERS)
+        .map(|_| {
+            let cache = Arc::clone(&cache);
+            let key = key.clone();
+            let fallback_loads = Arc::clone(&fallback_loads);
+            let waiter_tx = waiter_tx.clone();
+            std::thread::spawn(move || {
+                let result = cache.lease(key, || {
+                    fallback_loads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok((
+                        Arc::<[u8]>::from(vec![0x2a; 4]),
+                        Arc::<[u8]>::from(vec![0x11; 4]),
+                    ))
+                });
+                waiter_tx.send(result.is_err()).unwrap();
+            })
+        })
+        .collect::<Vec<_>>();
+    drop(waiter_tx);
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while cache.in_flight_waiter_count(&key) != WAITERS {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "all callers must join the in-flight load before it panics"
+        );
+        std::thread::yield_now();
+    }
+
+    release_tx.send(()).unwrap();
+    assert!(
+        loader.join().is_err(),
+        "the elected loader must retain its original panic behavior"
+    );
+
+    for _ in 0..WAITERS {
+        assert!(
+            waiter_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("a waiter remained blocked after the loader panicked"),
+            "waiters must receive a materialization error"
+        );
+    }
+    for waiter in waiters {
+        waiter.join().unwrap();
+    }
+
+    assert_eq!(
+        fallback_loads.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "waiters must share the failed load rather than retrying concurrently"
+    );
+
+    // The failed in-flight marker must be removed so a later request can retry.
+    let recovered = cache
+        .lease(key, || {
+            Ok((
+                Arc::<[u8]>::from(vec![0x2a; 4]),
+                Arc::<[u8]>::from(vec![0x11; 4]),
+            ))
+        })
+        .unwrap();
+    assert_eq!(recovered.0.as_ref(), [0x2a; 4].as_slice());
+}
