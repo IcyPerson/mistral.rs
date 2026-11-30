@@ -51,24 +51,36 @@ type SharedLoadResult = std::result::Result<LeasedExpert, Arc<str>>;
 struct InFlightLoad {
     result: Mutex<Option<SharedLoadResult>>,
     ready: Condvar,
+    // Test-only visibility makes the panic/wakeup regression deterministic.
+    #[cfg(test)]
+    waiters: std::sync::atomic::AtomicUsize,
 }
 
 impl InFlightLoad {
     fn wait(&self) -> candle_core::Result<LeasedExpert> {
-        let mut result = self
-            .result
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        while result.is_none() {
-            result = self
-                .ready
-                .wait(result)
+        #[cfg(test)]
+        self.waiters.fetch_add(1, Ordering::Relaxed);
+
+        let waited = {
+            let mut result = self
+                .result
+                .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-        }
-        match result.as_ref().expect("load result was checked") {
-            Ok((blocks, scales)) => Ok((blocks.clone(), scales.clone())),
-            Err(message) => Err(candle_core::Error::msg(message.to_string())),
-        }
+            while result.is_none() {
+                result = self
+                    .ready
+                    .wait(result)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+            match result.as_ref().expect("load result was checked") {
+                Ok((blocks, scales)) => Ok((blocks.clone(), scales.clone())),
+                Err(message) => Err(candle_core::Error::msg(message.to_string())),
+            }
+        };
+
+        #[cfg(test)]
+        self.waiters.fetch_sub(1, Ordering::Relaxed);
+        waited
     }
 
     fn complete(&self, result: SharedLoadResult) {
@@ -186,7 +198,20 @@ impl ExpertRamCache {
         }
 
         let started = std::time::Instant::now();
-        let loaded = load.take().expect("the elected loader owns the closure")();
+        // A panic in the elected materializer must not strand same-key callers
+        // on the Condvar. Wake them with an error, remove the in-flight entry,
+        // then preserve the loader's original panic semantics.
+        let loaded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            load.take().expect("the elected loader owns the closure")()
+        }));
+        let loaded = match loaded {
+            Ok(loaded) => loaded,
+            Err(payload) => {
+                in_flight.complete(Err(Arc::<str>::from("MoE expert materialization panicked")));
+                self.finish_in_flight(&key, &in_flight);
+                std::panic::resume_unwind(payload);
+            }
+        };
         match loaded {
             Err(error) => {
                 in_flight.complete(Err(Arc::<str>::from(error.to_string())));
@@ -242,6 +267,16 @@ impl ExpertRamCache {
                 Ok((blocks, scales))
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn in_flight_waiter_count(&self, key: &ExpertKey) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .in_flight
+            .get(key)
+            .map_or(0, |load| load.waiters.load(Ordering::Relaxed))
     }
 
     fn finish_in_flight(&self, key: &ExpertKey, in_flight: &Arc<InFlightLoad>) {
