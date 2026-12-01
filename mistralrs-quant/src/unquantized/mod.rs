@@ -936,7 +936,7 @@ mod tests {
         let weight = Tensor::zeros((2, 65), DType::BF16, &device)?;
         let layer = <UnquantLinear as QuantMethod>::new(QuantMethodConfig::Unquantized(
             Linear::new(weight, None),
-        )?);
+        ))?;
         let mut tensors = crate::uqff_version_tensors();
         tensors.extend(layer.serialize_uqff("test.linear", IsqType::AFQ3)?);
         let stamp = std::time::SystemTime::now()
