@@ -784,7 +784,7 @@ impl MXFP4Layer {
         let indices_dims = indices.dims();
 
         // Routing must be shaped [tokens, topk]; a rank-mismatched indices
-        // tensor would otherwise panic on the topk read below (or mis-index
+        // tensor would otherwise panic on the topk read below (or index incorrectly
         // the gather rows).
         if x_dims.len() != 2 && x_dims.len() != 3 {
             candle_core::bail!(
@@ -822,7 +822,7 @@ impl MXFP4Layer {
             );
         }
         // A scales stack with matching total length but wrong shape would
-        // silently mis-index expert data, so validate it explicitly.
+        // silently index expert data incorrectly, so validate it explicitly.
         if self.scales.dims() != [num_experts, n, k / MXFP4_BLOCK_SIZE] {
             candle_core::bail!(
                 "MXFP4 routed gather requires scales stacked as [experts, N, K/{}], got {:?}",
@@ -1716,7 +1716,7 @@ mod tests {
 
         // Wrong scales shape: same element count flattened, but [E, N, K/32]
         // is required, so a [E, K/32, N] stack must bail instead of silently
-        // mis-indexing expert data.
+        // indexing expert data incorrectly.
         let bad_scales = MXFP4Layer::from_parts(
             layer.blocks.clone(),
             layer.scales.transpose(1, 2)?.contiguous()?,
