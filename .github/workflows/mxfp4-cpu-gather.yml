@@ -42,6 +42,11 @@ jobs:
       - name: Run quantization crate tests
         run: cargo test --locked -p mistralrs-quant
 
+      - name: Verify and benchmark dense CPU MoE gather against index_select
+        run: |
+          cargo test --locked -p mistralrs-quant -- --list | grep -F 'dense_gather_benchmark: test'
+          cargo test --locked -p mistralrs-quant dense_gather_benchmark -- --ignored --nocapture
+
       - name: Benchmark CPU MXFP4 gather against the serial reference
         run: cargo test --locked -p mistralrs-quant mxfp4::tests::cpu_mxfp4_gather_benchmark -- --ignored --nocapture
 
