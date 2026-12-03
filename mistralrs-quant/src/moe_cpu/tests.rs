@@ -342,8 +342,12 @@ fn grouped_gather_matches_the_fused_kernel() {
     const ROWS: usize = TOKENS * TOPK;
 
     let packed = pseudo_random_bytes(EXPERTS * N * K / 2, 0xfeed);
+    // Keep this grouped-vs-fused comparison well-conditioned: the two valid
+    // f32 reduction orders can diverge on near-zero outputs when synthetic
+    // E8M0 exponents span an extreme range. Wider exponent coverage lives in
+    // `every_kernel_matches_the_scalar_reference` above.
     let scales: Vec<u8> = (0..EXPERTS * N * K / 32)
-        .map(|index| 118 + (index % 20) as u8)
+        .map(|index| 118 + (index % 15) as u8)
         .collect();
     let per_slot_x: Vec<f32> = (0..ROWS * K)
         .map(|index| ((index * 13 % 41) as f32 - 20.0) / 9.0)
