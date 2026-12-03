@@ -160,13 +160,22 @@ fn zram_bytes() -> Option<(u64, u64)> {
     Some((orig, compressed))
 }
 
-/// `(user_seconds, system_seconds)` spent by this process.
-fn cpu_seconds() -> (f64, f64) {
+/// `(user_seconds, system_seconds)` spent by this process when supported.
+#[cfg(unix)]
+fn cpu_seconds() -> Option<(f64, f64)> {
     let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
     // SAFETY: `rusage` is a plain C struct and `RUSAGE_SELF` addresses this process.
-    unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) };
+    if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) } != 0 {
+        return None;
+    }
     let secs = |tv: libc::timeval| tv.tv_sec as f64 + tv.tv_usec as f64 / 1e6;
-    (secs(usage.ru_utime), secs(usage.ru_stime))
+    Some((secs(usage.ru_utime), secs(usage.ru_stime)))
+}
+
+/// Windows does not expose the POSIX `getrusage` interface used by this benchmark.
+#[cfg(not(unix))]
+fn cpu_seconds() -> Option<(f64, f64)> {
+    None
 }
 
 fn percentile(mut samples: Vec<f64>, p: f64) -> f64 {
@@ -197,7 +206,7 @@ fn main() -> Result<()> {
     let stats = mistralrs_quant::global_moe_cpu_stats();
     stats.reset();
     let wall_started = Instant::now();
-    let (cpu_user_start, cpu_system_start) = cpu_seconds();
+    let cpu_start = cpu_seconds();
 
     // Layer construction is not measured; the cold call below is.
     let layer = build_layer(&config)?;
@@ -236,9 +245,12 @@ fn main() -> Result<()> {
     }
     assert!(decode_sum.is_finite());
 
-    let (cpu_user_end, cpu_system_end) = cpu_seconds();
+    let cpu_end = cpu_seconds();
     let wall_s = wall_started.elapsed().as_secs_f64();
-    let cpu_s = (cpu_user_end - cpu_user_start) + (cpu_system_end - cpu_system_start);
+    let cpu_s = cpu_start.zip(cpu_end).map(|(start, end)| {
+        (end.0 - start.0) + (end.1 - start.1)
+    });
+    let cpu_utilization_pct = cpu_s.map(|seconds| 100.0 * seconds / wall_s);
     let snapshot = stats.snapshot();
     let peak_rss_mib = peak_rss_bytes().map(|b| b as f64 / (1024.0 * 1024.0));
     let zram = zram_bytes();
@@ -264,7 +276,7 @@ fn main() -> Result<()> {
             "zram_orig_mib": zram.map(|(orig, _)| orig as f64 / (1024.0 * 1024.0)),
             "zram_compressed_mib": zram.map(|(_, compr)| compr as f64 / (1024.0 * 1024.0)),
             "cpu_time_s": cpu_s,
-            "cpu_utilization_pct": 100.0 * cpu_s / wall_s,
+            "cpu_utilization_pct": cpu_utilization_pct,
             "wall_s": wall_s,
             "cache_hits": snapshot.cache_hits,
             "cache_misses": snapshot.cache_misses,
@@ -323,10 +335,12 @@ fn main() -> Result<()> {
         ),
         None => println!("  zram: not present"),
     }
-    println!(
-        "  cpu_time_s: {cpu_s:.2}  cpu_utilization_pct: {:.0}",
-        100.0 * cpu_s / wall_s
-    );
+    match (cpu_s, cpu_utilization_pct) {
+        (Some(cpu_s), Some(cpu_utilization_pct)) => println!(
+            "  cpu_time_s: {cpu_s:.2}  cpu_utilization_pct: {cpu_utilization_pct:.0}"
+        ),
+        _ => println!("  cpu_time_s: unavailable on this platform"),
+    }
     println!("cache & transfer:");
     println!(
         "  hits: {}  misses: {}  evictions: {}  hit_rate: {:.1}%",
