@@ -346,8 +346,14 @@ fn grouped_gather_matches_the_fused_kernel() {
     // f32 reduction orders can diverge on near-zero outputs when synthetic
     // E8M0 exponents span an extreme range. Wider exponent coverage lives in
     // `every_kernel_matches_the_scalar_reference` above.
+    // Keep the e8m0 scale band tight. Full-range scales make the packed
+    // row dot and the dequantize-then-dot formulations cancel ~1e8x of
+    // magnitude, so accumulation-order differences can shift the comparison
+    // beyond its tolerance. Well-conditioned data keeps this test focused on
+    // routing, layout and bias indexing. Kernel correctness across the full
+    // scale range is tested separately against the scalar reference.
     let scales: Vec<u8> = (0..EXPERTS * N * K / 32)
-        .map(|index| 118 + (index % 15) as u8)
+        .map(|index| 124 + (index % 3) as u8)
         .collect();
     let per_slot_x: Vec<f32> = (0..ROWS * K)
         .map(|index| ((index * 13 % 41) as f32 - 20.0) / 9.0)

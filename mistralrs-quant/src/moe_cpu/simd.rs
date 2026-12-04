@@ -225,15 +225,48 @@ pub mod x86 {
 
     /// AVX2 f32 dot for the grouped path.
     ///
+    /// Four independent accumulators keep both FMA ports busy: a single
+    /// accumulator chain serializes on FMA latency (~4-5 cycles per
+    /// instruction), which left most of the machine's multiply throughput
+    /// idle and let the batched-matmul legacy path win decode-shaped calls.
+    ///
     /// # Safety
     /// Requires AVX2 and FMA.
     #[target_feature(enable = "avx2,fma")]
     pub unsafe fn dot_f32_avx2(a: &[f32], b: &[f32]) -> f32 {
         debug_assert_eq!(a.len(), b.len());
-        let mut acc = _mm256_setzero_ps();
-        let len = a.len() & !7;
+        let mut acc0 = _mm256_setzero_ps();
+        let mut acc1 = _mm256_setzero_ps();
+        let mut acc2 = _mm256_setzero_ps();
+        let mut acc3 = _mm256_setzero_ps();
+        let unrolled = a.len() & !31;
         let mut i = 0;
-        while i < len {
+        while i < unrolled {
+            acc0 = _mm256_fmadd_ps(
+                _mm256_loadu_ps(a.as_ptr().add(i)),
+                _mm256_loadu_ps(b.as_ptr().add(i)),
+                acc0,
+            );
+            acc1 = _mm256_fmadd_ps(
+                _mm256_loadu_ps(a.as_ptr().add(i + 8)),
+                _mm256_loadu_ps(b.as_ptr().add(i + 8)),
+                acc1,
+            );
+            acc2 = _mm256_fmadd_ps(
+                _mm256_loadu_ps(a.as_ptr().add(i + 16)),
+                _mm256_loadu_ps(b.as_ptr().add(i + 16)),
+                acc2,
+            );
+            acc3 = _mm256_fmadd_ps(
+                _mm256_loadu_ps(a.as_ptr().add(i + 24)),
+                _mm256_loadu_ps(b.as_ptr().add(i + 24)),
+                acc3,
+            );
+            i += 32;
+        }
+        let mut acc = _mm256_add_ps(_mm256_add_ps(acc0, acc1), _mm256_add_ps(acc2, acc3));
+        let vectored = a.len() & !7;
+        while i < vectored {
             acc = _mm256_fmadd_ps(
                 _mm256_loadu_ps(a.as_ptr().add(i)),
                 _mm256_loadu_ps(b.as_ptr().add(i)),
