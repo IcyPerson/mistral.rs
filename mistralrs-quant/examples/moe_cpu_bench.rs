@@ -247,9 +247,9 @@ fn main() -> Result<()> {
 
     let cpu_end = cpu_seconds();
     let wall_s = wall_started.elapsed().as_secs_f64();
-    let cpu_s = cpu_start.zip(cpu_end).map(|(start, end)| {
-        (end.0 - start.0) + (end.1 - start.1)
-    });
+    let cpu_s = cpu_start
+        .zip(cpu_end)
+        .map(|(start, end)| (end.0 - start.0) + (end.1 - start.1));
     let cpu_utilization_pct = cpu_s.map(|seconds| 100.0 * seconds / wall_s);
     let snapshot = stats.snapshot();
     let peak_rss_mib = peak_rss_bytes().map(|b| b as f64 / (1024.0 * 1024.0));
@@ -336,9 +336,9 @@ fn main() -> Result<()> {
         None => println!("  zram: not present"),
     }
     match (cpu_s, cpu_utilization_pct) {
-        (Some(cpu_s), Some(cpu_utilization_pct)) => println!(
-            "  cpu_time_s: {cpu_s:.2}  cpu_utilization_pct: {cpu_utilization_pct:.0}"
-        ),
+        (Some(cpu_s), Some(cpu_utilization_pct)) => {
+            println!("  cpu_time_s: {cpu_s:.2}  cpu_utilization_pct: {cpu_utilization_pct:.0}")
+        }
         _ => println!("  cpu_time_s: unavailable on this platform"),
     }
     println!("cache & transfer:");
