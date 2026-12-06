@@ -343,7 +343,8 @@ pub(super) fn cgroup_v2_dir(relative: &str) -> Option<std::path::PathBuf> {
     Some(Path::new("/sys/fs/cgroup").join(relative_path))
 }
 
-/// cgroup v2 memory headroom for this process, when the limit is finite.
+/// cgroup v2 memory headroom for this process, constrained by every
+/// finite ancestor limit (a parent may impose a tighter limit than the leaf).
 #[cfg(target_os = "linux")]
 fn cgroup_v2_headroom_bytes() -> Option<u64> {
     let cgroups = std::fs::read_to_string("/proc/self/cgroup").ok()?;
@@ -352,16 +353,34 @@ fn cgroup_v2_headroom_bytes() -> Option<u64> {
         .find_map(|line| line.strip_prefix("0::"))?
         .trim();
     let base = cgroup_v2_dir(relative)?;
-    let limit = std::fs::read_to_string(base.join("memory.max"))
-        .ok()?
-        .trim()
-        .parse::<u64>()
-        .ok()?;
-    let used = std::fs::read_to_string(base.join("memory.current"))
-        .ok()
-        .and_then(|text| text.trim().parse::<u64>().ok())
-        .unwrap_or(0);
-    Some(limit.saturating_sub(used))
+    let root = std::path::Path::new("/sys/fs/cgroup");
+    let mut dir = base;
+    let mut headroom = None;
+
+    loop {
+        let max_text = std::fs::read_to_string(dir.join("memory.max")).ok();
+        if let Some(limit) = max_text
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| *value != "max")
+            .and_then(|value| value.parse::<u64>().ok())
+        {
+            let used = std::fs::read_to_string(dir.join("memory.current"))
+                .ok()
+                .and_then(|text| text.trim().parse::<u64>().ok())
+                .unwrap_or(0);
+            let available = limit.saturating_sub(used);
+            headroom = Some(headroom.map_or(available, |current: u64| current.min(available)));
+        }
+
+        if dir == root {
+            break;
+        }
+        if !dir.pop() || !dir.starts_with(root) {
+            break;
+        }
+    }
+    headroom
 }
 
 #[cfg(not(target_os = "linux"))]
