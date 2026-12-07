@@ -26,17 +26,17 @@
 use rayon::prelude::*;
 
 use candle_core::{CpuStorage, DType, Device, Result, Storage, Tensor};
-use half::{bf16, f16};
+use half::{bf16, f16, slice::HalfFloatSliceExt};
 
 use crate::moe_cpu::simd::dot_f32;
 use crate::moe_cpu::stats::global_moe_cpu_stats;
 
-/// Output rows of W converted per parallel chunk.
+/// Output columns (rows of W) computed per parallel task.
 const DENSE_BLOCK_N: usize = 32;
 
 thread_local! {
     /// Per-worker f16/bf16 -> f32 conversion scratch, reused across experts
-    /// and calls so the dense grouped path allocates nothing per gather.
+    /// and calls so conversion allocates nothing per gather.
     static CONVERT_SCRATCH: std::cell::RefCell<Vec<f32>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
@@ -48,12 +48,14 @@ enum DenseStack<'a> {
     BF16(&'a [bf16]),
 }
 
-/// `line[row_id] = dot(x_row(row_id), weights)` for every routed row id.
+/// `lines[i][n_local] = dot(x_row(routed[i]), weights)` for every routed row.
 ///
 /// `x_row(row_id)` is `x[row_id * k..]` for per-route inputs and
 /// `x[(row_id / topk) * k..]` for one input row shared across the topk experts.
+#[allow(clippy::too_many_arguments)]
 fn dot_routed_rows(
-    line: &mut [f32],
+    lines: &mut [&mut [f32]],
+    n_local: usize,
     routed: &[u32],
     x: &[f32],
     k: usize,
@@ -61,14 +63,14 @@ fn dot_routed_rows(
     x_has_topk: bool,
     weights: &[f32],
 ) {
-    for &row_id in routed.iter() {
+    for (line, &row_id) in lines.iter_mut().zip(routed) {
         let row_id = row_id as usize;
         let x_offset = if x_has_topk {
             row_id * k
         } else {
             row_id / topk * k
         };
-        line[row_id] = dot_f32(&x[x_offset..x_offset + k], weights);
+        line[n_local] = dot_f32(&x[x_offset..x_offset + k], weights);
     }
 }
 
@@ -168,9 +170,8 @@ pub fn try_dense_grouped_gather(
         .record_borrowed_bytes(routed_experts as u64 * (n as u64 * k as u64 * element_size as u64));
 
     // One gather over whatever contiguous float stack backs `weights`: borrow
-    // the storage zero-copy (the read guard stays alive for the whole gather),
-    // stream each selected expert once through the counting-sorted rows, and
-    // allocate only the `[tokens, topk, N]` output.
+    // the storage zero-copy (the read guard stays alive for the whole gather)
+    // and stream each selected expert once through the counting-sorted rows.
     let gather_over = |weights: &Tensor| -> Result<Option<Tensor>> {
         let (w_storage, w_layout) = weights.storage_and_layout();
         let stack = match (&*w_storage, w_layout.contiguous_offsets()) {
@@ -197,76 +198,71 @@ pub fn try_dense_grouped_gather(
             return Ok(None);
         }
 
-        let mut out_n_major = vec![0f32; out_len];
+        // Row-major `[rows, N]`, so no transpose copy is needed afterwards.
+        let mut out = vec![0f32; out_len];
         let expert_stride = n * k;
         if rows > 0 {
+            // One task per (routed expert, column block). Each task owns the
+            // matching column slice of every row routed to its expert.
+            let blocks_per_row = n.div_ceil(DENSE_BLOCK_N);
+            let mut first_task = vec![0usize; experts];
+            let mut tasks: Vec<(usize, usize, Vec<&mut [f32]>)> = Vec::new();
             for expert in 0..experts {
-                let start = offsets[expert] as usize;
-                let end = offsets[expert + 1] as usize;
-                if start == end {
+                let count = (offsets[expert + 1] - offsets[expert]) as usize;
+                if count == 0 {
                     continue;
                 }
-                let routed = &rows_by_expert[start..end];
-                let weight_base = expert * expert_stride;
-                out_n_major
-                    .par_chunks_mut(DENSE_BLOCK_N * rows)
-                    .enumerate()
-                    .for_each(|(chunk_idx, chunk)| {
-                        let n0 = chunk_idx * DENSE_BLOCK_N;
-                        let n_count = chunk.len() / rows;
-                        CONVERT_SCRATCH.with(|cell| {
-                            let mut scratch = cell.borrow_mut();
-                            for n_local in 0..n_count {
-                                let output_row = n0 + n_local;
-                                let row_offset = weight_base + output_row * k;
-                                let line = &mut chunk[n_local * rows..(n_local + 1) * rows];
-                                match &stack {
-                                    DenseStack::F32(data) => dot_routed_rows(
-                                        line,
-                                        routed,
-                                        &x_data,
-                                        k,
-                                        topk,
-                                        x_has_topk,
-                                        &data[row_offset..row_offset + k],
-                                    ),
-                                    DenseStack::F16(data) => {
-                                        scratch.resize(k, 0.0);
-                                        for (dst, src) in scratch
-                                            .iter_mut()
-                                            .zip(&data[row_offset..row_offset + k])
-                                        {
-                                            *dst = src.to_f32();
-                                        }
-                                        dot_routed_rows(
-                                            line, routed, &x_data, k, topk, x_has_topk, &scratch,
-                                        );
-                                    }
-                                    DenseStack::BF16(data) => {
-                                        scratch.resize(k, 0.0);
-                                        for (dst, src) in scratch
-                                            .iter_mut()
-                                            .zip(&data[row_offset..row_offset + k])
-                                        {
-                                            *dst = src.to_f32();
-                                        }
-                                        dot_routed_rows(
-                                            line, routed, &x_data, k, topk, x_has_topk, &scratch,
-                                        );
-                                    }
-                                }
-                            }
-                        });
-                    });
+                first_task[expert] = tasks.len();
+                tasks.extend(
+                    (0..blocks_per_row).map(|block| (expert, block, Vec::with_capacity(count))),
+                );
             }
+            // Rows are visited in ascending order, matching the stable
+            // counting sort in `rows_by_expert`.
+            for (line, &expert) in out.chunks_mut(n).zip(&indices_data) {
+                let base = first_task[expert as usize];
+                for (block, piece) in line.chunks_mut(DENSE_BLOCK_N).enumerate() {
+                    tasks[base + block].2.push(piece);
+                }
+            }
+
+            tasks
+                .into_par_iter()
+                .for_each(|(expert, block, mut lines)| {
+                    let routed = &rows_by_expert
+                        [offsets[expert] as usize..offsets[expert + 1] as usize];
+                    let n0 = block * DENSE_BLOCK_N;
+                    let n_count = (n - n0).min(DENSE_BLOCK_N);
+                    let weight_base = expert * expert_stride;
+                    CONVERT_SCRATCH.with(|cell| {
+                        let mut scratch = cell.borrow_mut();
+                        for n_local in 0..n_count {
+                            let row_offset = weight_base + (n0 + n_local) * k;
+                            let weights: &[f32] = match &stack {
+                                DenseStack::F32(data) => &data[row_offset..row_offset + k],
+                                DenseStack::F16(data) => {
+                                    scratch.resize(k, 0.0);
+                                    data[row_offset..row_offset + k]
+                                        .convert_to_f32_slice(&mut scratch);
+                                    &scratch
+                                }
+                                DenseStack::BF16(data) => {
+                                    scratch.resize(k, 0.0);
+                                    data[row_offset..row_offset + k]
+                                        .convert_to_f32_slice(&mut scratch);
+                                    &scratch
+                                }
+                            };
+                            dot_routed_rows(
+                                &mut lines, n_local, routed, &x_data, k, topk, x_has_topk, weights,
+                            );
+                        }
+                    });
+                });
         }
 
         Ok(Some(
-            Tensor::from_vec(out_n_major, (n, rows), &Device::Cpu)?
-                .t()?
-                .contiguous()?
-                .to_dtype(a.dtype())?
-                .reshape((tokens, topk, n))?,
+            Tensor::from_vec(out, (tokens, topk, n), &Device::Cpu)?.to_dtype(a.dtype())?,
         ))
     };
 
