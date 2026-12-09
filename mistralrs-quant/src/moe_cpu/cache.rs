@@ -343,6 +343,49 @@ pub(super) fn cgroup_v2_dir(relative: &str) -> Option<std::path::PathBuf> {
     Some(Path::new("/sys/fs/cgroup").join(relative_path))
 }
 
+
+/// Compute headroom for a cgroup memory limit. If a finite limit is known but
+/// current usage cannot be read or parsed, fail closed with zero headroom.
+#[cfg(target_os = "linux")]
+fn cgroup_memory_headroom(limit_text: Option<&str>, current_text: Option<&str>) -> Option<u64> {
+    let limit = limit_text?
+        .trim()
+        .parse::<u64>()
+        .ok()?;
+    let used = current_text
+        .and_then(|text| text.trim().parse::<u64>().ok())
+        .unwrap_or(limit);
+    Some(limit.saturating_sub(used))
+}
+
+#[cfg(test)]
+mod cgroup_memory_tests {
+    use super::cgroup_memory_headroom;
+
+    #[test]
+    fn finite_limit_uses_valid_current_usage() {
+        assert_eq!(cgroup_memory_headroom(Some("2048"), Some("1536")), Some(512));
+    }
+
+    #[test]
+    fn unreadable_or_invalid_current_usage_fails_closed() {
+        assert_eq!(cgroup_memory_headroom(Some("2048"), None), Some(0));
+        assert_eq!(cgroup_memory_headroom(Some("2048"), Some("bad")), Some(0));
+    }
+
+    #[test]
+    fn usage_above_limit_saturates_to_zero() {
+        assert_eq!(cgroup_memory_headroom(Some("2048"), Some("4096")), Some(0));
+    }
+
+    #[test]
+    fn unlimited_or_invalid_limit_has_no_constraint() {
+        assert_eq!(cgroup_memory_headroom(Some("max"), Some("100")), None);
+        assert_eq!(cgroup_memory_headroom(Some("bad"), Some("100")), None);
+        assert_eq!(cgroup_memory_headroom(None, Some("100")), None);
+    }
+}
+
 /// cgroup v2 memory headroom for this process, constrained by every
 /// finite ancestor limit (a parent may impose a tighter limit than the leaf).
 #[cfg(target_os = "linux")]
@@ -365,11 +408,9 @@ fn cgroup_v2_headroom_bytes() -> Option<u64> {
             .filter(|value| *value != "max")
             .and_then(|value| value.parse::<u64>().ok())
         {
-            let used = std::fs::read_to_string(dir.join("memory.current"))
-                .ok()
-                .and_then(|text| text.trim().parse::<u64>().ok())
-                .unwrap_or(0);
-            let available = limit.saturating_sub(used);
+            let current = std::fs::read_to_string(dir.join("memory.current")).ok();
+            let available = cgroup_memory_headroom(Some(limit), current.as_deref())
+                .expect("a finite cgroup limit has a headroom result");
             headroom = Some(headroom.map_or(available, |current: u64| current.min(available)));
         }
 
