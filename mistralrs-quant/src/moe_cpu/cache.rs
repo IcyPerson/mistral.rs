@@ -344,6 +344,7 @@ pub(super) fn cgroup_v2_dir(relative: &str) -> Option<std::path::PathBuf> {
 }
 
 
+#[cfg(any(target_os = "linux", test))]
 /// Compute headroom for a known finite cgroup memory limit. If current
 /// usage cannot be read or parsed, fail closed with zero headroom.
 ///
