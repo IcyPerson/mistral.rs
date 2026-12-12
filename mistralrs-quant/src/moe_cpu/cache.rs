@@ -343,6 +343,41 @@ pub(super) fn cgroup_v2_dir(relative: &str) -> Option<std::path::PathBuf> {
     Some(Path::new("/sys/fs/cgroup").join(relative_path))
 }
 
+
+#[cfg(any(target_os = "linux", test))]
+/// Compute headroom for a known finite cgroup memory limit. If current
+/// usage cannot be read or parsed, fail closed with zero headroom.
+///
+/// Kept platform-independent so the arithmetic regression tests also compile
+/// on non-Linux CI runners.
+fn cgroup_memory_headroom(limit: u64, current_text: Option<&str>) -> u64 {
+    let used = current_text
+        .and_then(|text| text.trim().parse::<u64>().ok())
+        .unwrap_or(limit);
+    limit.saturating_sub(used)
+}
+
+#[cfg(test)]
+mod cgroup_memory_tests {
+    use super::cgroup_memory_headroom;
+
+    #[test]
+    fn finite_limit_uses_valid_current_usage() {
+        assert_eq!(cgroup_memory_headroom(2048, Some("1536")), 512);
+    }
+
+    #[test]
+    fn unreadable_or_invalid_current_usage_fails_closed() {
+        assert_eq!(cgroup_memory_headroom(2048, None), 0);
+        assert_eq!(cgroup_memory_headroom(2048, Some("bad")), 0);
+    }
+
+    #[test]
+    fn usage_above_limit_saturates_to_zero() {
+        assert_eq!(cgroup_memory_headroom(2048, Some("4096")), 0);
+    }
+}
+
 /// cgroup v2 memory headroom for this process, constrained by every
 /// finite ancestor limit (a parent may impose a tighter limit than the leaf).
 #[cfg(target_os = "linux")]
@@ -365,11 +400,8 @@ fn cgroup_v2_headroom_bytes() -> Option<u64> {
             .filter(|value| *value != "max")
             .and_then(|value| value.parse::<u64>().ok())
         {
-            let used = std::fs::read_to_string(dir.join("memory.current"))
-                .ok()
-                .and_then(|text| text.trim().parse::<u64>().ok())
-                .unwrap_or(0);
-            let available = limit.saturating_sub(used);
+            let current = std::fs::read_to_string(dir.join("memory.current")).ok();
+            let available = cgroup_memory_headroom(limit, current.as_deref());
             headroom = Some(headroom.map_or(available, |current: u64| current.min(available)));
         }
 
